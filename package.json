@@ -8,9 +8,17 @@
     "index.mjs",
     "icon.svg",
     "lib",
-    "page",
+    "page/index.html",
+    "page/style.css",
+    "page/app.js",
+    "page/icon.svg",
+    "page/bridge.js",
     "README.md"
   ],
+  "scripts": {
+    "build": "node build.mjs",
+    "prepublishOnly": "node build.mjs"
+  },
   "keywords": [
     "magpie",
     "magpie-plugin",
