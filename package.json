@@ -1,6 +1,6 @@
 {
   "name": "magpie-mihomo-proxy",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Magpie 自定义插件：独立托管 mihomo 内核、订阅管理、单端口共享网关与 Codex/供应商一号一节点代理分配",
   "type": "module",
   "main": "./index.mjs",
@@ -51,6 +51,10 @@
     },
     "permissions": [
       "providers:list"
-    ]
+    ],
+    "options": {
+      "gatewayPort": 18280,
+      "controllerPort": 19290
+    }
   }
 }

@@ -884,12 +884,12 @@
   function renderSettingsTab() {
     var settings = S.settings || {};
     var gp = S.magpieGlobalProxy || {};
-    var gpMode = settings.globalProxyMode || 'auto';
+    var gpMode = settings.globalProxyMode || 'off';
     $('globalProxyModeSelect').value = gpMode;
     $('globalProxyTargetField').hidden = gpMode !== 'manual';
     $('globalProxyTargetSelect').innerHTML = cleanSelectOptionsHtml(settings.globalProxyTargetId || '', false, '', true);
-    $('syncPluginProxyToggle').checked = settings.syncPluginProxy !== false;
-    $('syncUpdateProxyToggle').checked = settings.syncUpdateProxy !== false;
+    $('syncPluginProxyToggle').checked = settings.syncPluginProxy === true;
+    $('syncUpdateProxyToggle').checked = settings.syncUpdateProxy === true;
     $('globalProxyHint').textContent = gp.proxy
       ? ('当前 Magpie 设置代理：' + gp.proxy)
       : '当前 Magpie 设置里的全局代理为空，点击「保存并同步」即可接管';

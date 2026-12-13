@@ -38,6 +38,7 @@ import {
   readMagpieAccountHealth,
   readMagpieGlobalProxy,
   restoreAllBindings,
+  restoreGlobalProxy,
 } from './lib/magpie.mjs';
 import { loadTraffic, pollTraffic, resetTraffic, startTrafficStream, stopTrafficStream } from './lib/traffic.mjs';
 
@@ -177,21 +178,17 @@ function aggregateTargetServiceStatus(target, serviceChecks) {
 }
 
 function syncGlobalProxyIfEnabled(store) {
-  const mode = store.settings?.globalProxyMode || 'auto';
+  const mode = store.settings?.globalProxyMode || 'off';
   if (mode === 'off') {
-    const cur = readMagpieGlobalProxy();
-    const patch = {};
-    if (cur.proxy.includes('u-global:')) patch.proxy = '';
-    if (cur.pluginProxy.includes('u-global:')) patch.pluginProxy = '';
-    if (cur.updateProxy.includes('u-global:')) patch.updateProxy = '';
-    if (Object.keys(patch).length > 0) applyMagpieGlobalProxy(patch);
+    restoreGlobalProxy();
     return;
   }
   const url = globalGatewayUrl(store);
+  const cur = readMagpieGlobalProxy();
   applyMagpieGlobalProxy({
     proxy: url,
-    pluginProxy: store.settings.syncPluginProxy ? url : undefined,
-    updateProxy: store.settings.syncUpdateProxy ? url : undefined,
+    pluginProxy: store.settings.syncPluginProxy ? url : (cur.pluginProxy.includes('u-global:') ? '' : undefined),
+    updateProxy: store.settings.syncUpdateProxy ? url : (cur.updateProxy.includes('u-global:') ? '' : undefined),
   });
 }
 
@@ -577,13 +574,13 @@ async function executeCommand(cmd, store) {
   }
 
   if (action === 'global_proxy_save') {
-    const gpMode = cmd.globalProxyMode === 'manual' || cmd.globalProxyMode === 'off' ? cmd.globalProxyMode : 'auto';
+    const gpMode = cmd.globalProxyMode === 'auto' || cmd.globalProxyMode === 'manual' ? cmd.globalProxyMode : 'off';
     store.settings = {
       ...store.settings,
       globalProxyMode: gpMode,
       globalProxyTargetId: gpMode === 'manual' ? String(cmd.globalProxyTargetId || '') : '',
-      syncPluginProxy: cmd.syncPluginProxy !== false,
-      syncUpdateProxy: cmd.syncUpdateProxy !== false,
+      syncPluginProxy: cmd.syncPluginProxy === true,
+      syncUpdateProxy: cmd.syncUpdateProxy === true,
     };
     saveStore(store);
 
@@ -734,6 +731,7 @@ async function executeCommand(cmd, store) {
       saveStore(store);
     } else if (status.running && store.nodes.length === 0) {
       await stopCore(store);
+      restoreGlobalProxy();
     }
     return { ok: true, message: `已删除「${src?.name || sourceId}」（移除 ${removed} 个节点）`, at: now() };
   }
@@ -756,7 +754,8 @@ async function executeCommand(cmd, store) {
 
   if (action === 'core_stop') {
     await stopCore(store);
-    return { ok: true, message: '私有 mihomo 核心已停止', at: now() };
+    restoreGlobalProxy();
+    return { ok: true, message: '私有 mihomo 核心已停止（已自动还原 Magpie 全局代理）', at: now() };
   }
 
   if (action === 'test_delays') {
@@ -1199,6 +1198,8 @@ function startWatchdog() {
             invalidateStreamContext();
             syncTrafficStream(store, true);
           }
+        } else {
+          restoreGlobalProxy();
         }
       }
     } catch { /* retry next tick */ }
@@ -1209,7 +1210,20 @@ function startWatchdog() {
   if (typeof watchdogTimer.unref === 'function') watchdogTimer.unref();
 }
 
+let shutdownHooksRegistered = false;
+function registerShutdownHooks() {
+  if (shutdownHooksRegistered) return;
+  shutdownHooksRegistered = true;
+  const onStop = () => {
+    try { stopTrafficStream(); } catch {}
+    try { restoreGlobalProxy(); } catch {}
+  };
+  process.once('SIGTERM', onStop);
+  process.once('SIGINT', onStop);
+}
+
 export const MihomoProxyPlugin = async (_input, options = {}) => {
+  registerShutdownHooks();
   try {
     await runHost(options || {});
   } catch { /* never break plugin init */ }
