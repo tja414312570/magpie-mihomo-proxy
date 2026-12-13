@@ -20,6 +20,14 @@
     "proxy"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tja414312570/magpie-mihomo-proxy.git"
+  },
+  "homepage": "https://github.com/tja414312570/magpie-mihomo-proxy#readme",
+  "bugs": {
+    "url": "https://github.com/tja414312570/magpie-mihomo-proxy/issues"
+  },
   "magpie": {
     "name": "Mihomo 代理",
     "icon": "icon.svg",
