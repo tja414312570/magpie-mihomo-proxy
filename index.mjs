@@ -1,0 +1,1174 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_PROBE_TARGETS,
+  atomicWriteText,
+  buildLogicalTargets,
+  dataDir,
+  getTargetMap,
+  loadStore,
+  removeSource,
+  saveStore,
+  upsertSourceNodes,
+} from './lib/store.mjs';
+import { detectKernel, downloadKernel, setCustomKernel } from './lib/kernel.mjs';
+import { fetchSubscription, parseSubscriptionContent } from './lib/parser.mjs';
+import {
+  checkExitIpViaGateway,
+  coreStatus,
+  ensureCore,
+  globalGatewayUrl,
+  listNetworkInterfaces,
+  nodeIdFromProxyUrl,
+  probeUrlViaGateway,
+  proxyUrlForAccount,
+  proxyUrlForNode,
+  proxyUrlForRawNode,
+  readUserMap,
+  resolveOutboundInterface,
+  stopCore,
+  testDelays,
+} from './lib/core.mjs';
+import {
+  applyMagpieGlobalProxy,
+  applyProviderBindings,
+  listProvidersWithAccounts,
+  readMagpieAccountHealth,
+  readMagpieGlobalProxy,
+  restoreAllBindings,
+} from './lib/magpie.mjs';
+import { loadTraffic, pollTraffic, resetTraffic } from './lib/traffic.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const STATE_JSON = path.join(dataDir(), 'plugin-state.json');
+const LAST_CMD_JSON = path.join(dataDir(), 'plugin-last-cmd.json');
+const EXIT_CHECKS_JSON = path.join(dataDir(), 'exit-checks.json');
+const SERVICE_CHECKS_JSON = path.join(dataDir(), 'service-checks.json');
+const FAILOVER_LOG_JSON = path.join(dataDir(), 'failover-log.json');
+const PAGE_STATE_JS = path.join(HERE, 'page', 'state.js');
+const PAGE_LIVE_JS = path.join(HERE, 'page', 'live.js');
+
+const now = () => new Date().toISOString();
+
+let currentProgress = null;
+let currentPartial = null;
+let testTaskRunning = false;
+let lastCompletedAt = 0;
+const watchdogFailStreaks = new Map(); // "<providerId>:<accountKey>" -> consecutive failure count
+
+function readJson(file, fallback = {}) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJson(file, data) {
+  atomicWriteText(file, JSON.stringify(data, null, 2) + '\n');
+}
+
+function writePageStateJs(state) {
+  atomicWriteText(PAGE_STATE_JS, `window.__MIHOMO_PROXY_STATE__ = ${JSON.stringify(state)};\n`);
+}
+
+function writeLiveJs({ coreRunning, traffic, progress, partial, completedAt }) {
+  const payload = {
+    ts: Date.now(),
+    coreRunning: !!coreRunning,
+    traffic: traffic || loadTraffic(),
+    progress: progress !== undefined ? progress : currentProgress,
+    partial: partial !== undefined ? partial : currentPartial,
+    completedAt: completedAt !== undefined ? completedAt : lastCompletedAt,
+  };
+  try {
+    atomicWriteText(PAGE_LIVE_JS, `window.__MIHOMO_PROXY_LIVE__ = ${JSON.stringify(payload)};\n`);
+  } catch { /* ignore transient write contention */ }
+}
+
+function appendFailoverLog(entries) {
+  if (!Array.isArray(entries) || entries.length === 0) return;
+  const prev = readJson(FAILOVER_LOG_JSON, []);
+  const list = [...entries, ...(Array.isArray(prev) ? prev : [])].slice(0, 30);
+  writeJson(FAILOVER_LOG_JSON, list);
+}
+
+function makeSourceId(prefix, seed) {
+  return `${prefix}_${crypto.createHash('sha256').update(`${seed}:${Date.now()}`).digest('hex').slice(0, 8)}`;
+}
+
+function choiceFromStoredProxy(proxyUrl, targetMap, userMap, targets) {
+  if (!proxyUrl) return '__follow__';
+  if (proxyUrl === 'direct') return 'direct';
+  const tid = nodeIdFromProxyUrl(proxyUrl, userMap);
+  if (!tid) return '__external__';
+  if (targetMap.has(tid)) return tid;
+  const container = targets.find((t) => t.members?.some((m) => m.id === tid));
+  return container ? container.id : '__external__';
+}
+
+function buildNameMaps(store, targets) {
+  const targetNameMap = {};
+  for (const t of targets) {
+    targetNameMap[t.id] = { name: t.name, isGroup: t.isGroup };
+  }
+  const memberNameMap = {};
+  for (const n of store.nodes || []) {
+    memberNameMap[n.id] = { name: n.name, type: n.type };
+  }
+  return { targetNameMap, memberNameMap };
+}
+
+function migrateBindingsToMergedTargets(store, targets) {
+  const memberToGroup = new Map();
+  for (const t of targets) {
+    if (!t.isGroup) continue;
+    for (const m of t.members || []) memberToGroup.set(m.id, t.id);
+  }
+  let changed = false;
+  for (const b of Object.values(store.bindings || {})) {
+    if (!b || typeof b !== 'object') continue;
+    if (b.proxyNodeId && memberToGroup.has(b.proxyNodeId)) {
+      b.proxyNodeId = memberToGroup.get(b.proxyNodeId);
+      changed = true;
+    }
+    if (b.accountNodes) {
+      for (const [k, tid] of Object.entries(b.accountNodes)) {
+        if (memberToGroup.has(tid)) {
+          b.accountNodes[k] = memberToGroup.get(tid);
+          changed = true;
+        }
+      }
+    }
+  }
+  return changed;
+}
+
+function matchProbesForProvider(probeTargets, providerId) {
+  const enabled = (probeTargets || DEFAULT_PROBE_TARGETS).filter((p) => p.enabled !== false);
+  if (enabled.length === 0) return [];
+  const pid = String(providerId || '').toLowerCase();
+  const specific = enabled.filter(
+    (p) => Array.isArray(p.providers) && p.providers.some((tag) => pid.includes(String(tag).toLowerCase())),
+  );
+  return specific.length > 0 ? specific : enabled;
+}
+
+function aggregateTargetServiceStatus(target, serviceChecks) {
+  const status = {};
+  for (const m of target.members || []) {
+    const sc = serviceChecks?.[m.id];
+    if (!sc || typeof sc !== 'object') continue;
+    for (const [probeId, res] of Object.entries(sc)) {
+      if (!res || typeof res !== 'object') continue;
+      const cur = status[probeId];
+      if (!cur) {
+        status[probeId] = { ...res };
+      } else if (!cur.ok && res.ok) {
+        status[probeId] = { ...res };
+      } else if (cur.ok && res.ok && typeof res.ms === 'number' && (cur.ms == null || res.ms < cur.ms)) {
+        status[probeId] = { ...res };
+      }
+    }
+  }
+  return status;
+}
+
+function syncGlobalProxyIfEnabled(store) {
+  const mode = store.settings?.globalProxyMode || 'auto';
+  if (mode === 'off') {
+    const cur = readMagpieGlobalProxy();
+    const patch = {};
+    if (cur.proxy.includes('u-global:')) patch.proxy = '';
+    if (cur.pluginProxy.includes('u-global:')) patch.pluginProxy = '';
+    if (cur.updateProxy.includes('u-global:')) patch.updateProxy = '';
+    if (Object.keys(patch).length > 0) applyMagpieGlobalProxy(patch);
+    return;
+  }
+  const url = globalGatewayUrl(store);
+  applyMagpieGlobalProxy({
+    proxy: url,
+    pluginProxy: store.settings.syncPluginProxy ? url : undefined,
+    updateProxy: store.settings.syncUpdateProxy ? url : undefined,
+  });
+}
+
+async function probeTargetForProbes(store, target, probes, serviceChecks) {
+  const probeUrl = proxyUrlForNode(store, target.id);
+  let allOk = true;
+  let lastErr = '';
+  for (const pt of probes) {
+    const res = await probeUrlViaGateway(store, probeUrl, pt.url, 6000);
+    const repMember = target.bestMember || target.members?.[0];
+    if (repMember?.id) {
+      if (!serviceChecks[repMember.id]) serviceChecks[repMember.id] = {};
+      serviceChecks[repMember.id][pt.id] = res;
+    }
+    if (!res.ok) {
+      allOk = false;
+      lastErr = `${pt.name}: ${res.err || '不可达'}`;
+      break;
+    }
+  }
+  return { ok: allOk, err: lastErr };
+}
+
+/**
+ * Diagnose accounts of a provider (lagging quotas or failed service probes) and
+ * optionally replace broken proxies with verified healthy, distinct-exit-IP targets.
+ */
+async function healProviderAccounts(store, providerId, opts = {}) {
+  const exitChecks = opts.exitChecks || readJson(EXIT_CHECKS_JSON, {});
+  const serviceChecks = opts.serviceChecks || readJson(SERVICE_CHECKS_JSON, {});
+  const targets = buildLogicalTargets(store, exitChecks);
+  const targetMap = new Map(targets.map((t) => [t.id, t]));
+  const probes = matchProbesForProvider(store.settings?.probeTargets, providerId);
+  if (probes.length === 0) {
+    throw new Error('没有启用的业务连通性测试地址，请先在设置中启用至少一项');
+  }
+
+  const kernel = detectKernel(store);
+  await ensureCore(store, kernel, { exitChecks, serviceChecks });
+  saveStore(store);
+
+  const { providers } = listProvidersWithAccounts();
+  const provider = providers.find((p) => p.id === providerId);
+  if (!provider) throw new Error(`找不到供应商: ${providerId}`);
+
+  const healthMap = readMagpieAccountHealth().byAccountKey;
+  const userMap = readUserMap();
+
+  const boundAccounts = provider.accounts.map((a) => {
+    const tid = choiceFromStoredProxy(a.proxy, targetMap, userMap, targets);
+    const uid = `${providerId}:${a.key}`;
+    const h = healthMap[uid] || {};
+    const target = targetMap.get(tid) || null;
+    const svcStatus = target ? aggregateTargetServiceStatus(target, serviceChecks) : {};
+    const cachedFailed = probes.some((pt) => svcStatus[pt.id]?.ok === false);
+    return {
+      account: a,
+      uid,
+      targetId: tid,
+      target,
+      quotaStale: !!h.quotaStale,
+      staleMinutes: h.staleMinutes || 0,
+      cachedFailed,
+    };
+  });
+
+  const suspects = boundAccounts.filter(
+    (x) => x.target && (x.quotaStale || x.cachedFailed || opts.checkAll),
+  );
+
+  if (suspects.length === 0) {
+    return { tested: 0, failed: 0, replaced: [], message: '所有已绑定账号当前均健康，无需替换' };
+  }
+
+  const confirmedFailed = [];
+  for (const s of suspects) {
+    const res = await probeTargetForProbes(store, s.target, probes, serviceChecks);
+    if (!res.ok) {
+      confirmedFailed.push({ ...s, failReason: res.err });
+    }
+  }
+  writeJson(SERVICE_CHECKS_JSON, serviceChecks);
+
+  if (!opts.autoReplace) {
+    return {
+      tested: suspects.length,
+      failed: confirmedFailed.length,
+      replaced: [],
+      message:
+        confirmedFailed.length > 0
+          ? `复测 ${suspects.length} 个可疑账号：${confirmedFailed.length} 个业务连通失败（可点「一键替换异常代理」）`
+          : `复测 ${suspects.length} 个可疑账号：节点目前均已连通`,
+    };
+  }
+
+  if (confirmedFailed.length === 0) {
+    return {
+      tested: suspects.length,
+      failed: 0,
+      replaced: [],
+      message: `复测 ${suspects.length} 个账号均已恢复连通，无需替换`,
+    };
+  }
+
+  // Build healthy candidate pool avoiding IPs already used by healthy accounts
+  const failedAccountKeys = new Set(confirmedFailed.map((x) => x.account.key));
+  const usedIpsByHealthy = new Set();
+  const failedTargetIds = new Set(confirmedFailed.map((x) => x.targetId));
+
+  for (const x of boundAccounts) {
+    if (failedAccountKeys.has(x.account.key)) continue;
+    if (x.target?.exitIp?.ip) usedIpsByHealthy.add(x.target.exitIp.ip);
+  }
+
+  const sortedCandidates = targets
+    .filter((t) => !t.retired && !failedTargetIds.has(t.id) && typeof t.bestDelay === 'number')
+    .sort((a, b) => a.bestDelay - b.bestDelay);
+
+  const verifiedHealthyCache = new Map();
+  const isCandidateHealthy = async (t) => {
+    if (verifiedHealthyCache.has(t.id)) return verifiedHealthyCache.get(t.id);
+    const svc = aggregateTargetServiceStatus(t, serviceChecks);
+    if (probes.some((pt) => svc[pt.id]?.ok === false)) {
+      verifiedHealthyCache.set(t.id, false);
+      return false;
+    }
+    const probeRes = await probeTargetForProbes(store, t, probes, serviceChecks);
+    verifiedHealthyCache.set(t.id, probeRes.ok);
+    return probeRes.ok;
+  };
+
+  if (!store.bindings[providerId]) {
+    store.bindings[providerId] = { perAccount: true, proxyNodeId: '', accountNodes: {} };
+  }
+  const binding = store.bindings[providerId];
+  binding.perAccount = true;
+  if (!binding.accountNodes) binding.accountNodes = {};
+
+  const replaced = [];
+  const logEntries = [];
+  const accountUrlsToApply = {};
+
+  for (const f of confirmedFailed) {
+    let chosen = null;
+    // Pass 1: unique unused exit IP
+    for (const cand of sortedCandidates) {
+      const ip = cand.exitIp?.ip || '';
+      if (ip && usedIpsByHealthy.has(ip)) continue;
+      if (await isCandidateHealthy(cand)) {
+        chosen = cand;
+        break;
+      }
+    }
+    // Pass 2: fallback to any verified healthy node if unique IPs exhausted
+    if (!chosen) {
+      for (const cand of sortedCandidates) {
+        if (await isCandidateHealthy(cand)) {
+          chosen = cand;
+          break;
+        }
+      }
+    }
+    if (!chosen) continue;
+
+    if (chosen.exitIp?.ip) usedIpsByHealthy.add(chosen.exitIp.ip);
+    binding.accountNodes[f.account.key] = chosen.id;
+    accountUrlsToApply[f.account.key] = proxyUrlForAccount(store, providerId, f.account.key);
+
+    const entry = {
+      at: now(),
+      providerId,
+      accountKey: f.account.key,
+      fromTargetId: f.targetId,
+      fromName: f.target?.name || f.targetId,
+      toTargetId: chosen.id,
+      toName: chosen.name,
+      reason: opts.triggerReason || f.failReason || '业务连通失败',
+    };
+    replaced.push(entry);
+    logEntries.push(entry);
+  }
+
+  writeJson(SERVICE_CHECKS_JSON, serviceChecks);
+
+  if (replaced.length > 0) {
+    saveStore(store);
+    await ensureCore(store, kernel, { exitChecks, serviceChecks });
+    saveStore(store);
+    applyProviderBindings(providerId, { perAccount: true, accountUrls: accountUrlsToApply });
+    appendFailoverLog(logEntries);
+  }
+
+  return {
+    tested: suspects.length,
+    failed: confirmedFailed.length,
+    replaced,
+    message:
+      replaced.length > 0
+        ? `已为 ${replaced.length} 个异常账号自动替换健康代理（${replaced.map((r) => `${r.accountKey.split(' · ')[0]} → ${r.toName.split(' | ')[0]}`).slice(0, 2).join('；')}${replaced.length > 2 ? ' 等' : ''}）`
+        : `检测到 ${confirmedFailed.length} 个异常账号，但未找到可连通 ${probes[0].name} 的健康替代节点`,
+  };
+}
+
+async function runBackgroundTestTask(initialStore, cmd) {
+  const store = initialStore;
+  const kernel = detectKernel(store);
+  const exitChecks = readJson(EXIT_CHECKS_JSON, {});
+  const serviceChecks = readJson(SERVICE_CHECKS_JSON, {});
+  const ids = store.nodes.map((n) => n.id);
+  const nodeNameById = new Map(store.nodes.map((n) => [n.id, n.name]));
+
+  const liveDelays = { ...(store.delays || {}) };
+  const liveExits = { ...exitChecks };
+  const liveServices = { ...serviceChecks };
+  currentPartial = { delays: liveDelays, exitChecks: liveExits, serviceChecks: liveServices };
+
+  let lastProgressWrite = 0;
+  const reportProgress = (phase, done, total, currentNode, text, force = false) => {
+    const percent = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    currentProgress = { running: true, phase, done, total, percent, currentNode: currentNode || '', text };
+    const t = Date.now();
+    if (force || t - lastProgressWrite >= 250 || done === total) {
+      lastProgressWrite = t;
+      writeLiveJs({ coreRunning: true, traffic: loadTraffic(), progress: currentProgress, partial: currentPartial });
+    }
+  };
+
+  try {
+    // Stage 1: Latency test
+    reportProgress('delay', 0, ids.length, '', `正在测速 0/${ids.length}…`, true);
+    const ds = await testDelays(store, ids, {
+      concurrency: 10,
+      onProgress: (done, total, nid, ms) => {
+        liveDelays[nid] = typeof ms === 'number' ? ms : null;
+        const nName = String(nodeNameById.get(nid) || nid).split(' | ')[0];
+        reportProgress('delay', done, total, nName, `正在测速 ${done}/${total} · ${nName}`);
+      },
+    });
+    store.delays = { ...store.delays, ...ds };
+    saveStore(store);
+
+    const okNodes = store.nodes.filter((n) => typeof ds[n.id] === 'number');
+    let exitOkCount = 0;
+
+    // Stage 2: Exit IP probe
+    if (cmd.checkExits !== false && okNodes.length > 0) {
+      let cursor = 0;
+      let doneExit = 0;
+      reportProgress('exit', 0, okNodes.length, '', `核验出口 IP 0/${okNodes.length}…`, true);
+      const probeWorker = async () => {
+        for (;;) {
+          const idx = cursor++;
+          if (idx >= okNodes.length) return;
+          const n = okNodes[idx];
+          const nName = String(n.name || n.id).split(' | ')[0];
+          try {
+            const res = await checkExitIpViaGateway(store, proxyUrlForRawNode(store, n.id));
+            liveExits[n.id] = res;
+            exitOkCount++;
+          } catch { /* ignore individual node failure */ }
+          doneExit++;
+          reportProgress('exit', doneExit, okNodes.length, nName, `核验出口 IP ${doneExit}/${okNodes.length} · ${nName}`);
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(6, okNodes.length) }, () => probeWorker()));
+      writeJson(EXIT_CHECKS_JSON, liveExits);
+    }
+
+    // Stage 3: Service reachability probe
+    const enabledProbes = (store.settings?.probeTargets || DEFAULT_PROBE_TARGETS).filter((p) => p.enabled !== false);
+    if (cmd.checkServices !== false && okNodes.length > 0 && enabledProbes.length > 0) {
+      const tasks = [];
+      for (const n of okNodes) {
+        for (const pt of enabledProbes) tasks.push({ node: n, probe: pt });
+      }
+      let cursor = 0;
+      let doneSvc = 0;
+      reportProgress('service', 0, tasks.length, '', `业务连通检测 0/${tasks.length}…`, true);
+      const svcWorker = async () => {
+        for (;;) {
+          const idx = cursor++;
+          if (idx >= tasks.length) return;
+          const { node, probe } = tasks[idx];
+          const nName = String(node.name || node.id).split(' | ')[0];
+          const res = await probeUrlViaGateway(store, proxyUrlForRawNode(store, node.id), probe.url, 5500);
+          if (!liveServices[node.id]) liveServices[node.id] = {};
+          liveServices[node.id][probe.id] = res;
+          doneSvc++;
+          reportProgress(
+            'service',
+            doneSvc,
+            tasks.length,
+            `${nName} (${probe.name})`,
+            `连通性检测 ${doneSvc}/${tasks.length} · ${nName} (${probe.name})`,
+          );
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(8, tasks.length) }, () => svcWorker()));
+      writeJson(SERVICE_CHECKS_JSON, liveServices);
+    }
+
+    const targetsAfter = buildLogicalTargets(store, liveExits);
+    if (migrateBindingsToMergedTargets(store, targetsAfter)) {
+      saveStore(store);
+    }
+    await ensureCore(store, kernel, { exitChecks: liveExits, serviceChecks: liveServices });
+    saveStore(store);
+    syncGlobalProxyIfEnabled(store);
+
+    const groupCount = targetsAfter.filter((t) => t.isGroup).length;
+    const msg =
+      `测速完成：${okNodes.length}/${ids.length} 可用` +
+      (cmd.checkExits !== false ? `，核验 ${exitOkCount} 出口 IP，整合成 ${targetsAfter.length} 组（${groupCount} 多协议组）` : '') +
+      (enabledProbes.length ? `，完成 ${enabledProbes.map((p) => p.name).join('/')} 校验` : '');
+
+    currentProgress = null;
+    currentPartial = null;
+    lastCompletedAt = Date.now();
+
+    const finalState = await collectState(store, { ok: true, message: msg, at: now() }, null);
+    writeJson(STATE_JSON, finalState);
+    writePageStateJs(finalState);
+    writeLiveJs({ coreRunning: true, traffic: finalState.traffic, progress: null, partial: null, completedAt: lastCompletedAt });
+  } catch (err) {
+    const errMsg = `测速出错：${err?.message || err}`;
+    currentProgress = null;
+    currentPartial = null;
+    lastCompletedAt = Date.now();
+    const errState = await collectState(store, { ok: false, message: errMsg, at: now() }, errMsg);
+    writeJson(STATE_JSON, errState);
+    writePageStateJs(errState);
+    writeLiveJs({ coreRunning: errState.core?.running, traffic: errState.traffic, progress: null, partial: null, completedAt: lastCompletedAt });
+  } finally {
+    testTaskRunning = false;
+  }
+}
+
+async function executeCommand(cmd, store) {
+  const action = String(cmd?.action || '');
+  const exitChecks = readJson(EXIT_CHECKS_JSON, {});
+  const serviceChecks = readJson(SERVICE_CHECKS_JSON, {});
+
+  if (!action || action === 'refresh' || action === 'traffic_refresh') {
+    return { ok: true, message: action === 'traffic_refresh' ? '已刷新实时监控' : '已刷新状态', at: now() };
+  }
+
+  if (action === 'kernel_set') {
+    const res = setCustomKernel(store, cmd.path || '');
+    saveStore(store);
+    if (res.cleared) return { ok: true, message: '已清除自定义内核路径，恢复自动探测', at: now() };
+    return { ok: true, message: `内核已验证并保存：${res.path} (${res.version})`, at: now() };
+  }
+
+  if (action === 'kernel_download') {
+    const res = await downloadKernel(store);
+    saveStore(store);
+    return { ok: true, message: `已下载内核 ${res.version} 到 ${res.path}`, at: now() };
+  }
+
+  if (action === 'network_save') {
+    const mode = cmd.interfaceMode === 'manual' || cmd.interfaceMode === 'none' ? cmd.interfaceMode : 'auto';
+    const ifaceName = mode === 'manual' ? String(cmd.interfaceName || '').trim() : '';
+    const mergeByIp = cmd.mergeByIp !== false;
+    store.settings = {
+      ...store.settings,
+      mergeByIp,
+      interfaceMode: mode,
+      interfaceName: ifaceName,
+    };
+    saveStore(store);
+
+    const status = await coreStatus(store);
+    if (status.running && store.nodes.length > 0) {
+      await ensureCore(store, detectKernel(store), { exitChecks, serviceChecks });
+      saveStore(store);
+    }
+    const eff = resolveOutboundInterface(store);
+    return {
+      ok: true,
+      message: `已保存设置：出站=${eff.label}，同 IP 整合=${mergeByIp ? '开启' : '关闭'}`,
+      at: now(),
+    };
+  }
+
+  if (action === 'global_proxy_save') {
+    const gpMode = cmd.globalProxyMode === 'manual' || cmd.globalProxyMode === 'off' ? cmd.globalProxyMode : 'auto';
+    store.settings = {
+      ...store.settings,
+      globalProxyMode: gpMode,
+      globalProxyTargetId: gpMode === 'manual' ? String(cmd.globalProxyTargetId || '') : '',
+      syncPluginProxy: cmd.syncPluginProxy !== false,
+      syncUpdateProxy: cmd.syncUpdateProxy !== false,
+    };
+    saveStore(store);
+
+    if (gpMode !== 'off' && store.nodes.length > 0) {
+      const kernel = detectKernel(store);
+      await ensureCore(store, kernel, { exitChecks, serviceChecks });
+      saveStore(store);
+    }
+    syncGlobalProxyIfEnabled(store);
+
+    return {
+      ok: true,
+      message:
+        gpMode === 'off'
+          ? '已关闭 Magpie 全局代理接管'
+          : `已将 Magpie 全局代理同步为共享网关（127.0.0.1:${store.gateway.port}）`,
+      at: now(),
+    };
+  }
+
+  if (action === 'probes_save') {
+    const rawList = Array.isArray(cmd.probeTargets) ? cmd.probeTargets : [];
+    const cleaned = [];
+    const seen = new Set();
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object') continue;
+      const url = String(item.url || '').trim();
+      let u;
+      try { u = new URL(url); } catch { continue; }
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') continue;
+      const id = String(item.id || '').trim() || ('p_' + crypto.createHash('sha256').update(url).digest('hex').slice(0, 8));
+      if (seen.has(id)) continue;
+      seen.add(id);
+      cleaned.push({
+        id,
+        name: String(item.name || '').trim() || u.hostname,
+        url,
+        enabled: item.enabled !== false,
+        providers: Array.isArray(item.providers) ? item.providers.map((x) => String(x).toLowerCase()) : [],
+      });
+    }
+    if (cleaned.length === 0) throw new Error('请至少保留一个有效的 http(s):// 测试地址');
+    store.settings = {
+      ...store.settings,
+      autoFailover: cmd.autoFailover !== false,
+      probeTargets: cleaned,
+    };
+    saveStore(store);
+    return {
+      ok: true,
+      message: `已保存 ${cleaned.length} 项连通性测试地址（自动故障转移=${store.settings.autoFailover ? '开启' : '关闭'}）`,
+      at: now(),
+    };
+  }
+
+  if (action === 'source_add') {
+    const url = String(cmd.url || '').trim();
+    const { text, userinfo } = await fetchSubscription(url);
+    const sourceId = makeSourceId('sub', url);
+    const parsed = parseSubscriptionContent(text, sourceId);
+    const name = String(cmd.name || '').trim() || new URL(url).hostname;
+    const result = upsertSourceNodes(
+      store,
+      { id: sourceId, name, kind: 'url', url, userinfo, updatedAt: now(), error: '' },
+      parsed.nodes,
+      exitChecks,
+    );
+    saveStore(store);
+    const status = await coreStatus(store);
+    if (status.running) {
+      await ensureCore(store, detectKernel(store), { exitChecks, serviceChecks });
+      saveStore(store);
+    }
+    return {
+      ok: true,
+      message:
+        `已导入订阅「${result.source.name}」：${result.addedCount} 个节点` +
+        (parsed.filteredAds ? `（已过滤 ${parsed.filteredAds} 个广告节点）` : ''),
+      at: now(),
+    };
+  }
+
+  if (action === 'source_import') {
+    const content = String(cmd.content || '');
+    const name = String(cmd.name || '').trim() || `手动导入 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`;
+    const sourceId = makeSourceId('imp', `${name}:${content.slice(0, 64)}`);
+    const parsed = parseSubscriptionContent(content, sourceId);
+    const result = upsertSourceNodes(
+      store,
+      { id: sourceId, name, kind: 'paste', url: '', userinfo: '', updatedAt: now(), error: '' },
+      parsed.nodes,
+      exitChecks,
+    );
+    saveStore(store);
+    const status = await coreStatus(store);
+    if (status.running) {
+      await ensureCore(store, detectKernel(store), { exitChecks, serviceChecks });
+      saveStore(store);
+    }
+    return {
+      ok: true,
+      message: `已导入「${result.source.name}」：${result.addedCount} 个节点`,
+      at: now(),
+    };
+  }
+
+  if (action === 'source_refresh') {
+    const sourceId = String(cmd.sourceId || '');
+    const src = store.sources.find((s) => s.id === sourceId);
+    if (!src) throw new Error('找不到该订阅');
+    if (src.kind !== 'url' || !src.url) throw new Error('手动粘贴导入的来源不支持远程刷新');
+    try {
+      const { text, userinfo } = await fetchSubscription(src.url);
+      const parsed = parseSubscriptionContent(text, src.id);
+      const res = upsertSourceNodes(
+        store,
+        { id: src.id, name: src.name, kind: 'url', url: src.url, userinfo, updatedAt: now(), error: '' },
+        parsed.nodes,
+        exitChecks,
+      );
+      saveStore(store);
+      const status = await coreStatus(store);
+      if (status.running) {
+        await ensureCore(store, detectKernel(store), { exitChecks, serviceChecks });
+        saveStore(store);
+      }
+      return {
+        ok: true,
+        message: `订阅「${src.name}」已更新：${res.addedCount} 个节点` +
+          (res.retiredCount ? `（保留 ${res.retiredCount} 个已绑定旧节点）` : ''),
+        at: now(),
+      };
+    } catch (err) {
+      src.error = err?.message || String(err);
+      saveStore(store);
+      throw err;
+    }
+  }
+
+  if (action === 'source_delete') {
+    const sourceId = String(cmd.sourceId || '');
+    const src = store.sources.find((s) => s.id === sourceId);
+    const removed = removeSource(store, sourceId);
+    saveStore(store);
+    const status = await coreStatus(store);
+    if (status.running && store.nodes.length > 0) {
+      await ensureCore(store, detectKernel(store), { exitChecks, serviceChecks });
+      saveStore(store);
+    } else if (status.running && store.nodes.length === 0) {
+      await stopCore(store);
+    }
+    return { ok: true, message: `已删除「${src?.name || sourceId}」（移除 ${removed} 个节点）`, at: now() };
+  }
+
+  if (action === 'core_start' || action === 'core_restart') {
+    const kernel = detectKernel(store);
+    const st = await ensureCore(store, kernel, {
+      forceRestart: action === 'core_restart',
+      exitChecks,
+      serviceChecks,
+    });
+    saveStore(store);
+    syncGlobalProxyIfEnabled(store);
+    return {
+      ok: true,
+      message: `私有 mihomo 核心已启动，网关 127.0.0.1:${st.gatewayPort}（网卡 ${st.interfaceName || '系统默认'}）`,
+      at: now(),
+    };
+  }
+
+  if (action === 'core_stop') {
+    await stopCore(store);
+    return { ok: true, message: '私有 mihomo 核心已停止', at: now() };
+  }
+
+  if (action === 'test_delays') {
+    if (testTaskRunning) {
+      return { ok: true, message: '测速任务已在后台进行中…', at: now() };
+    }
+    const ids = store.nodes.map((n) => n.id);
+    if (ids.length === 0) throw new Error('没有可测速的节点');
+
+    const kernel = detectKernel(store);
+    await ensureCore(store, kernel, { exitChecks, serviceChecks });
+    saveStore(store);
+
+    testTaskRunning = true;
+    currentProgress = {
+      running: true,
+      phase: 'delay',
+      done: 0,
+      total: ids.length,
+      percent: 0,
+      currentNode: '',
+      text: `正在启动测速 0/${ids.length}…`,
+    };
+    currentPartial = {
+      delays: { ...(store.delays || {}) },
+      exitChecks: { ...exitChecks },
+      serviceChecks: { ...serviceChecks },
+    };
+    writeLiveJs({ coreRunning: true, traffic: loadTraffic(), progress: currentProgress, partial: currentPartial });
+
+    runBackgroundTestTask(store, cmd).catch(() => {
+      testTaskRunning = false;
+      currentProgress = null;
+      currentPartial = null;
+    });
+
+    return { ok: true, message: `已开始后台测速（共 ${ids.length} 个节点）…`, at: now() };
+  }
+
+  if (action === 'diagnose_and_heal') {
+    const providerId = String(cmd.providerId || 'codex').trim();
+    const res = await healProviderAccounts(store, providerId, {
+      autoReplace: !!cmd.autoReplace,
+      checkAll: !!cmd.checkAll,
+      exitChecks,
+      serviceChecks,
+      triggerReason: cmd.autoReplace ? '手动一键替换异常代理' : '手动复测',
+    });
+    return { ok: true, message: res.message, at: now() };
+  }
+
+  if (action === 'apply_bindings') {
+    const providerId = String(cmd.providerId || '').trim();
+    if (!providerId) throw new Error('未选择供应商');
+    const perAccount = !!cmd.perAccount;
+    const proxyNodeId = String(cmd.proxyNodeId || '__follow__');
+    const accountNodes = cmd.accountNodes && typeof cmd.accountNodes === 'object' ? cmd.accountNodes : {};
+
+    const targetMap = getTargetMap(store, exitChecks);
+    const validateChoice = (v) => {
+      if (!v || v === '__follow__' || v === 'direct') return v || '__follow__';
+      if (v === '__external__') return '__external__';
+      if (!targetMap.has(v)) throw new Error(`所选节点/整合组不存在或已删除: ${v}`);
+      return v;
+    };
+
+    const cleanProxyChoice = validateChoice(proxyNodeId);
+    const cleanAccountChoices = {};
+    if (perAccount) {
+      for (const [k, rawVal] of Object.entries(accountNodes)) {
+        const c = validateChoice(String(rawVal || '__follow__'));
+        if (c === '__external__') continue;
+        cleanAccountChoices[k] = c;
+      }
+    }
+
+    const usesGatewayNode =
+      (cleanProxyChoice !== '__follow__' && cleanProxyChoice !== 'direct' && cleanProxyChoice !== '__external__') ||
+      (perAccount &&
+        Object.values(cleanAccountChoices).some(
+          (v) => v && v !== '__follow__' && v !== 'direct' && v !== '__external__',
+        ));
+
+    store.bindings[providerId] = {
+      perAccount,
+      proxyNodeId: cleanProxyChoice === '__external__' || cleanProxyChoice === '__follow__' ? '' : cleanProxyChoice,
+      accountNodes: Object.fromEntries(
+        Object.entries(cleanAccountChoices).filter(([, v]) => v && v !== '__follow__' && v !== 'direct'),
+      ),
+    };
+    saveStore(store);
+
+    if (usesGatewayNode) {
+      const kernel = detectKernel(store);
+      await ensureCore(store, kernel, { exitChecks, serviceChecks });
+      saveStore(store);
+      syncGlobalProxyIfEnabled(store);
+    }
+
+    let proxyUrl;
+    if (cleanProxyChoice === '__follow__') proxyUrl = '';
+    else if (cleanProxyChoice === 'direct') proxyUrl = 'direct';
+    else if (cleanProxyChoice !== '__external__') proxyUrl = proxyUrlForNode(store, cleanProxyChoice);
+
+    const accountUrls = {};
+    if (perAccount) {
+      for (const [k, c] of Object.entries(cleanAccountChoices)) {
+        if (c === '__follow__') accountUrls[k] = '';
+        else if (c === 'direct') accountUrls[k] = 'direct';
+        else accountUrls[k] = proxyUrlForAccount(store, providerId, k);
+      }
+    }
+
+    applyProviderBindings(providerId, { perAccount, proxyUrl, accountUrls });
+    const count = perAccount ? Object.values(cleanAccountChoices).filter((v) => v !== '__follow__').length : 0;
+    return {
+      ok: true,
+      message: perAccount
+        ? `已将「${providerId}」的按账号独立代理写入 providers.json（已配置 ${count} 个账号，下个请求生效）`
+        : `已将「${providerId}」的代理写入 providers.json（下个请求生效）`,
+      at: now(),
+    };
+  }
+
+  if (action === 'restore_bindings') {
+    const res = restoreAllBindings();
+    store.bindings = {};
+    saveStore(store);
+    const status = await coreStatus(store);
+    if (status.running && store.nodes.length > 0) {
+      await ensureCore(store, detectKernel(store), { exitChecks, serviceChecks });
+      saveStore(store);
+    }
+    return {
+      ok: true,
+      message: res.restored.length
+        ? `已还原 ${res.restored.join('、')} 的原始代理设置`
+        : '没有需要还原的记录',
+      at: now(),
+    };
+  }
+
+  if (action === 'traffic_reset') {
+    const empty = resetTraffic();
+    writeLiveJs({ coreRunning: (await coreStatus(store)).running, traffic: empty, progress: null });
+    return { ok: true, message: '已清零流量统计记录', at: now() };
+  }
+
+  throw new Error(`未知命令: ${action}`);
+}
+
+async function collectState(store, last, error) {
+  const kernel = detectKernel(store);
+  const core = await coreStatus(store);
+  const exitChecks = readJson(EXIT_CHECKS_JSON, {});
+  const serviceChecks = readJson(SERVICE_CHECKS_JSON, {});
+  const targets = buildLogicalTargets(store, exitChecks);
+  const targetMap = new Map(targets.map((t) => [t.id, t]));
+  const userMap = readUserMap();
+  const { providers, hasRestore } = listProvidersWithAccounts();
+  const healthMap = readMagpieAccountHealth().byAccountKey;
+  const magpieGlobalProxy = readMagpieGlobalProxy();
+  const failoverLog = readJson(FAILOVER_LOG_JSON, []);
+
+  const enrichedTargets = targets.map((t) => ({
+    ...t,
+    proxyUrl: proxyUrlForNode(store, t.id),
+    serviceStatus: aggregateTargetServiceStatus(t, serviceChecks),
+  }));
+  const enrichedTargetMap = new Map(enrichedTargets.map((t) => [t.id, t]));
+
+  const enrichedProviders = providers.map((p) => {
+    const currentChoice = choiceFromStoredProxy(p.proxy, targetMap, userMap, targets);
+    const relevantProbes = matchProbesForProvider(store.settings?.probeTargets, p.id);
+    const accounts = p.accounts.map((a) => {
+      const choice = choiceFromStoredProxy(a.proxy, targetMap, userMap, targets);
+      const t = enrichedTargetMap.get(choice);
+      const mh = healthMap[`${p.id}:${a.key}`] || {};
+      let probeFailed = false;
+      let probeError = '';
+      if (t && t.serviceStatus) {
+        for (const pt of relevantProbes) {
+          const st = t.serviceStatus[pt.id];
+          if (st && st.ok === false) {
+            probeFailed = true;
+            probeError = `${pt.name}: ${st.err || '不可达'}`;
+            break;
+          }
+        }
+      }
+      const issues = [];
+      if (mh.quotaStale) issues.push(`额度滞后 ${mh.staleMinutes}m`);
+      if (probeFailed) issues.push(probeError);
+      return {
+        ...a,
+        currentChoice: choice,
+        health: {
+          quotaStale: !!mh.quotaStale,
+          staleMinutes: mh.staleMinutes || 0,
+          asOf: mh.asOf || '',
+          remainingPct: mh.remainingPct ?? null,
+          rateLimited: !!mh.rateLimited,
+          limitError: mh.limitError || '',
+          probeFailed,
+          probeError,
+          issueText: issues.join(' · '),
+        },
+      };
+    });
+    const hasPerAccount = accounts.some((a) => !!a.proxy);
+    return {
+      ...p,
+      currentChoice,
+      hasPerAccount,
+      accounts,
+    };
+  });
+
+  const nodes = (store.nodes || []).map((n) => {
+    const hasTested = store.delays != null && Object.prototype.hasOwnProperty.call(store.delays, n.id);
+    const d = store.delays?.[n.id];
+    return {
+      id: n.id,
+      sourceId: n.sourceId,
+      name: n.name,
+      type: n.type,
+      server: n.server || '',
+      retired: !!n.retired,
+      delay: typeof d === 'number' ? d : (hasTested ? null : undefined),
+      exitIp: exitChecks?.[n.id] || null,
+      serviceStatus: serviceChecks?.[n.id] || {},
+      proxyUrl: proxyUrlForNode(store, n.id),
+    };
+  });
+
+  const { targetNameMap, memberNameMap } = buildNameMaps(store, targets);
+  const traffic = core.running
+    ? await pollTraffic(store, userMap, targetNameMap, memberNameMap)
+    : loadTraffic();
+
+  const interfaces = listNetworkInterfaces();
+  const effectiveInterface = resolveOutboundInterface(store);
+
+  const primaryProvider = enrichedProviders[0] || null;
+  const totalAccounts = primaryProvider ? primaryProvider.accounts.length : 0;
+  const activeBindings = primaryProvider
+    ? primaryProvider.accounts.filter((a) => a.currentChoice && a.currentChoice !== '__follow__').length
+    : 0;
+  const validDelays = enrichedTargets.map((t) => t.bestDelay).filter((d) => typeof d === 'number');
+  const fastestDelay = validDelays.length ? Math.min(...validDelays) : null;
+  const uniqueExitIps = new Set(enrichedTargets.map((t) => t.exitIp?.ip).filter(Boolean)).size;
+
+  writeLiveJs({ coreRunning: core.running, traffic, progress: currentProgress });
+
+  return {
+    generatedAt: now(),
+    kernel,
+    core,
+    gateway: {
+      port: store.gateway.port,
+      controllerPort: store.gateway.controllerPort,
+    },
+    settings: store.settings,
+    magpieGlobalProxy,
+    network: {
+      interfaces,
+      effectiveInterface,
+    },
+    summary: {
+      providerName: primaryProvider ? primaryProvider.name : '-',
+      activeBindings,
+      totalAccounts,
+      targetCount: enrichedTargets.length,
+      uniqueExitIps,
+      fastestDelay,
+      effectiveNic: effectiveInterface.name || (effectiveInterface.mode === 'none' ? '系统默认' : '自动'),
+    },
+    sources: store.sources || [],
+    targets: enrichedTargets,
+    nodes,
+    providers: enrichedProviders,
+    hasRestore,
+    traffic,
+    failoverLog: Array.isArray(failoverLog) ? failoverLog : [],
+    last: last || null,
+    error: error || null,
+  };
+}
+
+export async function runHost(options = {}) {
+  const store = loadStore();
+  let last = null;
+  let error = null;
+
+  const cmdTs = Number(String(options.cmdId || '').split('-')[0]);
+  const fresh = !Number.isFinite(cmdTs) || cmdTs < 1e12 ? true : Date.now() - cmdTs < 120000;
+
+  try {
+    const cmd = options.cmd;
+    const done = readJson(LAST_CMD_JSON, {});
+    if (cmd && options.cmdId && done.id !== options.cmdId && fresh) {
+      try {
+        last = await executeCommand(cmd, store);
+      } catch (err) {
+        error = err?.message || String(err);
+        last = { ok: false, message: error, at: now() };
+      }
+      writeJson(LAST_CMD_JSON, { id: options.cmdId, at: Date.now() });
+    }
+  } catch (err) {
+    error = err?.message || String(err);
+  }
+
+  const state = await collectState(store, last, error);
+  writeJson(STATE_JSON, state);
+  writePageStateJs(state);
+  return state;
+}
+
+async function runAutoFailoverTick(store) {
+  if (!store.settings?.autoFailover) return;
+  const exitChecks = readJson(EXIT_CHECKS_JSON, {});
+  const serviceChecks = readJson(SERVICE_CHECKS_JSON, {});
+  const targets = buildLogicalTargets(store, exitChecks);
+  const targetMap = new Map(targets.map((t) => [t.id, t]));
+  const healthMap = readMagpieAccountHealth(180000).byAccountKey; // >3 min lag
+
+  for (const [providerId, b] of Object.entries(store.bindings || {})) {
+    if (!b?.perAccount || !b.accountNodes) continue;
+    const probes = matchProbesForProvider(store.settings?.probeTargets, providerId);
+    if (probes.length === 0) continue;
+
+    let anyConsecutiveFail = false;
+    for (const [accKey, tid] of Object.entries(b.accountNodes)) {
+      const uid = `${providerId}:${accKey}`;
+      const mh = healthMap[uid];
+      const target = targetMap.get(tid);
+      if (!mh?.quotaStale || !target) {
+        watchdogFailStreaks.delete(uid);
+        continue;
+      }
+      const res = await probeTargetForProbes(store, target, probes, serviceChecks);
+      if (!res.ok) {
+        const streak = (watchdogFailStreaks.get(uid) || 0) + 1;
+        watchdogFailStreaks.set(uid, streak);
+        if (streak >= 2) anyConsecutiveFail = true;
+      } else {
+        watchdogFailStreaks.delete(uid);
+      }
+    }
+    writeJson(SERVICE_CHECKS_JSON, serviceChecks);
+
+    if (anyConsecutiveFail) {
+      const healRes = await healProviderAccounts(store, providerId, {
+        autoReplace: true,
+        exitChecks,
+        serviceChecks,
+        triggerReason: '自动故障转移（额度滞后且连续探测失败）',
+      });
+      for (const r of healRes.replaced || []) {
+        watchdogFailStreaks.delete(`${providerId}:${r.accountKey}`);
+      }
+    }
+  }
+}
+
+let watchdogTimer = null;
+let watchdogBusy = false;
+let watchdogTick = 0;
+
+function startWatchdog() {
+  if (watchdogTimer) return;
+  watchdogTimer = setInterval(async () => {
+    if (watchdogBusy) return;
+    watchdogBusy = true;
+    watchdogTick++;
+    try {
+      const store = loadStore();
+      const st = await coreStatus(store);
+      if (st.running) {
+        const exitChecks = readJson(EXIT_CHECKS_JSON, {});
+        const targets = buildLogicalTargets(store, exitChecks);
+        const { targetNameMap, memberNameMap } = buildNameMaps(store, targets);
+        const traffic = await pollTraffic(store, readUserMap(), targetNameMap, memberNameMap);
+        writeLiveJs({ coreRunning: true, traffic, progress: currentProgress });
+
+        if (watchdogTick % 20 === 0) {
+          await runAutoFailoverTick(store);
+        }
+      } else if (watchdogTick % 5 === 0 && st.wantRunning && store.nodes.length > 0) {
+        const kernel = detectKernel(store);
+        if (kernel.found) {
+          const exitChecks = readJson(EXIT_CHECKS_JSON, {});
+          const serviceChecks = readJson(SERVICE_CHECKS_JSON, {});
+          await ensureCore(store, kernel, { exitChecks, serviceChecks });
+          saveStore(store);
+        }
+      }
+    } catch { /* retry next tick */ }
+    finally {
+      watchdogBusy = false;
+    }
+  }, 3000);
+  if (typeof watchdogTimer.unref === 'function') watchdogTimer.unref();
+}
+
+export const MihomoProxyPlugin = async (_input, options = {}) => {
+  try {
+    await runHost(options || {});
+  } catch { /* never break plugin init */ }
+  try {
+    startWatchdog();
+  } catch { /* best effort */ }
+  return {};
+};

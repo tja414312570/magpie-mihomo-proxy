@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none">
+  <defs>
+    <linearGradient id="mpBg" x1="4" y1="4" x2="44" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#0d9488"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="44" height="44" rx="11" fill="url(#mpBg)"/>
+  <rect x="2.5" y="2.5" width="43" height="43" rx="10.5" stroke="#ffffff" stroke-opacity="0.18"/>
+  <path d="M11.5 24H18" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round"/>
+  <path d="M23.5 24C27.5 24 28.5 14 34 14" stroke="#ffffff" stroke-width="2.3" stroke-linecap="round"/>
+  <path d="M24 24H34" stroke="#ffffff" stroke-width="2.3" stroke-linecap="round"/>
+  <path d="M23.5 24C27.5 24 28.5 34 34 34" stroke="#ffffff" stroke-width="2.3" stroke-linecap="round"/>
+  <circle cx="10" cy="24" r="2.2" fill="#ffffff" fill-opacity="0.9"/>
+  <circle cx="20.5" cy="24" r="3.6" fill="#ffffff"/>
+  <circle cx="36.5" cy="14" r="2.6" fill="#ffffff"/>
+  <circle cx="36.5" cy="24" r="2.6" fill="#ffffff"/>
+  <circle cx="36.5" cy="34" r="2.6" fill="#ffffff"/>
+</svg>

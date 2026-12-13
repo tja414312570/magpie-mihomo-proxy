@@ -1,0 +1,40 @@
+{
+  "name": "magpie-mihomo-proxy",
+  "version": "0.1.0",
+  "description": "Magpie 自定义插件：独立托管 mihomo 内核、订阅管理、单端口共享网关与 Codex/供应商一号一节点代理分配",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "icon.svg",
+    "lib",
+    "page",
+    "README.md"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "magpie-page",
+    "mihomo",
+    "clash",
+    "proxy"
+  ],
+  "license": "MIT",
+  "magpie": {
+    "name": "Mihomo 代理",
+    "icon": "icon.svg",
+    "page": {
+      "title": "Mihomo 代理",
+      "titles": {
+        "zh": "Mihomo 代理",
+        "zh-TW": "Mihomo 代理",
+        "en": "Mihomo Proxy"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg"
+    },
+    "permissions": [
+      "providers:list"
+    ]
+  }
+}
