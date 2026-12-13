@@ -4,8 +4,6 @@ Magpie 独立 mihomo 代理插件：自带私有内核托管、真实出口 IP �
 
 ## 界面预览
 
-> 截图中的账号邮箱、真实出口 IP 与订阅域名已做脱敏处理。
-
 ### 一号一节点与防撞 IP 分配
 ![代理分配](assets/preview-assign.png)
 
