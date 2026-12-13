@@ -2,6 +2,19 @@
 
 Magpie 独立 mihomo 代理插件：自带私有内核托管、真实出口 IP 整合、业务连通性检测、Magpie 全局代理联动与 Codex/供应商一号一节点分配。
 
+## 界面预览
+
+> 截图中的账号邮箱、真实出口 IP 与订阅域名已做脱敏处理。
+
+### 一号一节点与防撞 IP 分配
+![代理分配](assets/preview-assign.png)
+
+### 账号级实时流量与协议监控
+![流量监控](assets/preview-traffic.png)
+
+### 订阅整合与真实出口 IP / 连通性核验
+![订阅与节点](assets/preview-nodes.png)
+
 ## 安装
 
 ```powershell
