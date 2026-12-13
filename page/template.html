@@ -151,7 +151,28 @@
               <button type="button" class="mp-btn ghost danger" id="btnTrafficReset">清零</button>
             </div>
           </div>
-          <div id="trafficAccountWrap" class="mp-surface"></div>
+          <div class="mp-traffic-grid">
+            <div class="mp-traffic-col">
+              <div class="mp-col-head">
+                <span class="mp-col-title">实时网速</span>
+                <span class="mp-muted">最快排最前</span>
+              </div>
+              <div id="trafficLiveWrap" class="mp-surface"></div>
+            </div>
+            <div class="mp-traffic-col">
+              <div class="mp-col-head">
+                <span class="mp-col-title">流量排行</span>
+                <div class="mp-rank-filters" id="trafficRankFilters">
+                  <button type="button" class="mp-rank-btn active" data-rank="total">总流量</button>
+                  <button type="button" class="mp-rank-btn" data-rank="download">下载</button>
+                  <button type="button" class="mp-rank-btn" data-rank="upload">上传</button>
+                  <button type="button" class="mp-rank-btn" data-rank="downSpeed">下载速度</button>
+                  <button type="button" class="mp-rank-btn" data-rank="upSpeed">上传速度</button>
+                </div>
+              </div>
+              <div id="trafficRankWrap" class="mp-surface"></div>
+            </div>
+          </div>
 
           <div class="mp-section-head mp-mt">
             <div>
