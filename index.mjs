@@ -39,7 +39,7 @@ import {
   readMagpieGlobalProxy,
   restoreAllBindings,
 } from './lib/magpie.mjs';
-import { loadTraffic, pollTraffic, resetTraffic } from './lib/traffic.mjs';
+import { loadTraffic, pollTraffic, resetTraffic, startTrafficStream, stopTrafficStream } from './lib/traffic.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const STATE_JSON = path.join(dataDir(), 'plugin-state.json');
@@ -1010,6 +1010,8 @@ async function collectState(store, last, error) {
   const uniqueExitIps = new Set(enrichedTargets.map((t) => t.exitIp?.ip).filter(Boolean)).size;
 
   writeLiveJs({ coreRunning: core.running, traffic, progress: currentProgress });
+  invalidateStreamContext();
+  syncTrafficStream(store, core.running);
 
   return {
     generatedAt: now(),
@@ -1126,9 +1128,53 @@ async function runAutoFailoverTick(store) {
 let watchdogTimer = null;
 let watchdogBusy = false;
 let watchdogTick = 0;
+let cachedStreamCtx = null;
+
+function invalidateStreamContext() {
+  cachedStreamCtx = null;
+}
+
+function getStreamContext() {
+  const nowMs = Date.now();
+  if (cachedStreamCtx && nowMs - cachedStreamCtx.builtAt < 5000) {
+    return cachedStreamCtx;
+  }
+  const store = loadStore();
+  const exitChecks = readJson(EXIT_CHECKS_JSON, {});
+  const targets = buildLogicalTargets(store, exitChecks);
+  const { targetNameMap, memberNameMap } = buildNameMaps(store, targets);
+  cachedStreamCtx = {
+    builtAt: nowMs,
+    store,
+    userMap: readUserMap(),
+    targetNameMap,
+    memberNameMap,
+  };
+  return cachedStreamCtx;
+}
+
+function syncTrafficStream(store, coreRunning) {
+  if (coreRunning && store?.gateway?.controllerPort) {
+    startTrafficStream({
+      port: store.gateway.controllerPort,
+      secret: store.gateway.secret || '',
+      getContext: getStreamContext,
+      onUpdate: (traffic) => {
+        writeLiveJs({ coreRunning: true, traffic, progress: currentProgress });
+      },
+    });
+  } else {
+    stopTrafficStream();
+  }
+}
 
 function startWatchdog() {
   if (watchdogTimer) return;
+  try {
+    const bootStore = loadStore();
+    coreStatus(bootStore).then((st) => syncTrafficStream(bootStore, st.running)).catch(() => {});
+  } catch { /* best effort */ }
+
   watchdogTimer = setInterval(async () => {
     if (watchdogBusy) return;
     watchdogBusy = true;
@@ -1137,29 +1183,29 @@ function startWatchdog() {
       const store = loadStore();
       const st = await coreStatus(store);
       if (st.running) {
-        const exitChecks = readJson(EXIT_CHECKS_JSON, {});
-        const targets = buildLogicalTargets(store, exitChecks);
-        const { targetNameMap, memberNameMap } = buildNameMaps(store, targets);
-        const traffic = await pollTraffic(store, readUserMap(), targetNameMap, memberNameMap);
-        writeLiveJs({ coreRunning: true, traffic, progress: currentProgress });
-
-        if (watchdogTick % 20 === 0) {
+        syncTrafficStream(store, true);
+        if (watchdogTick % 4 === 0) {
           await runAutoFailoverTick(store);
         }
-      } else if (watchdogTick % 5 === 0 && st.wantRunning && store.nodes.length > 0) {
-        const kernel = detectKernel(store);
-        if (kernel.found) {
-          const exitChecks = readJson(EXIT_CHECKS_JSON, {});
-          const serviceChecks = readJson(SERVICE_CHECKS_JSON, {});
-          await ensureCore(store, kernel, { exitChecks, serviceChecks });
-          saveStore(store);
+      } else {
+        syncTrafficStream(store, false);
+        if (st.wantRunning && store.nodes.length > 0) {
+          const kernel = detectKernel(store);
+          if (kernel.found) {
+            const exitChecks = readJson(EXIT_CHECKS_JSON, {});
+            const serviceChecks = readJson(SERVICE_CHECKS_JSON, {});
+            await ensureCore(store, kernel, { exitChecks, serviceChecks });
+            saveStore(store);
+            invalidateStreamContext();
+            syncTrafficStream(store, true);
+          }
         }
       }
     } catch { /* retry next tick */ }
     finally {
       watchdogBusy = false;
     }
-  }, 3000);
+  }, 15000);
   if (typeof watchdogTimer.unref === 'function') watchdogTimer.unref();
 }
 

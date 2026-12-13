@@ -16,7 +16,10 @@
   var lastLiveTs = 0;
   var progressRunning = false;
   var lastCompletedAt = 0;
-  var pollTick = 0;
+  var livePollTimer = null;
+  var livePollInFlight = false;
+  var idleBackoffStep = 0;
+  var IDLE_BACKOFF_MS = [1000, 2000, 3000, 5000];
 
   var $ = function (id) { return document.getElementById(id); };
 
@@ -322,6 +325,7 @@
       $('trafficSubpage').hidden = true;
     }
     $('liveIndicator').hidden = tab !== 'traffic' || !(S.core && S.core.running);
+    if (tab === 'traffic') triggerLivePollNow();
   }
 
   function renderHeaderAndKpis() {
@@ -963,45 +967,95 @@
     return changed;
   }
 
-  async function pollLiveSilent() {
-    pollTick++;
-    if (sending || settingsOpen) return;
-    if (typeof magpie !== 'undefined' && magpie.visible === false) return;
-    if (!progressRunning && activeTab !== 'traffic' && (activeTab !== 'nodes' || pollTick % 2 !== 0)) {
-      if (pollTick % 3 !== 0) return;
+  function isPageVisible() {
+    if (document.hidden) return false;
+    if (typeof magpie !== 'undefined' && magpie.visible === false) return false;
+    return true;
+  }
+
+  function clearLivePollTimer() {
+    if (livePollTimer) {
+      clearTimeout(livePollTimer);
+      livePollTimer = null;
     }
-    if (!progressRunning && activeTab === 'assign' && pollTick % 3 !== 0) return;
+  }
+
+  function scheduleLivePoll(delayMs) {
+    clearLivePollTimer();
+    if (!isPageVisible()) return;
+    livePollTimer = setTimeout(pollLiveSilent, delayMs);
+  }
+
+  function triggerLivePollNow() {
+    idleBackoffStep = 0;
+    if (!isPageVisible()) return;
+    clearLivePollTimer();
+    pollLiveSilent();
+  }
+
+  async function pollLiveSilent() {
+    if (livePollInFlight) return;
+    if (!isPageVisible()) {
+      clearLivePollTimer();
+      return;
+    }
+    if (sending || settingsOpen) {
+      scheduleLivePoll(1500);
+      return;
+    }
+
+    livePollInFlight = true;
+    var nextDelay = IDLE_BACKOFF_MS[Math.min(idleBackoffStep, IDLE_BACKOFF_MS.length - 1)];
 
     try {
       var live = await loadLive();
-      if (!live) return;
+      if (live) {
+        var wasRunning = progressRunning;
+        renderProgressBox(live.progress);
 
-      var wasRunning = progressRunning;
-      renderProgressBox(live.progress);
+        if (live.completedAt && live.completedAt !== lastCompletedAt) {
+          var firstBoot = lastCompletedAt === 0;
+          lastCompletedAt = live.completedAt;
+          if (!firstBoot || wasRunning) {
+            try {
+              S = await loadState();
+              render();
+              if (S.last) showToast(S.last.message, S.last.ok !== false);
+            } catch (e1) { /* ignore */ }
+            idleBackoffStep = 0;
+            nextDelay = 800;
+            return;
+          }
+        }
 
-      if (live.completedAt && live.completedAt !== lastCompletedAt) {
-        var firstBoot = lastCompletedAt === 0;
-        lastCompletedAt = live.completedAt;
-        if (!firstBoot || wasRunning) {
-          try {
-            S = await loadState();
-            render();
-            if (S.last) showToast(S.last.message, S.last.ok !== false);
-          } catch (e1) { /* ignore */ }
-          return;
+        var changed = Boolean(live.ts && live.ts !== lastLiveTs);
+        if (changed) {
+          lastLiveTs = live.ts || 0;
+          if (live.traffic) S.traffic = live.traffic;
+          if (typeof live.coreRunning === 'boolean' && S.core) S.core.running = live.coreRunning;
+
+          var merged = live.partial ? mergeLivePartial(live.partial) : false;
+          renderHeaderAndKpis();
+          if (activeTab === 'traffic') renderTrafficTab();
+          if (merged && activeTab === 'nodes') renderNodesTab();
+        }
+
+        var hasFlow = Boolean(live.traffic && (live.traffic.upSpeed > 0 || live.traffic.downSpeed > 0));
+        if (progressRunning || changed || hasFlow) {
+          idleBackoffStep = 0;
+          nextDelay = 800;
+        } else {
+          idleBackoffStep = Math.min(idleBackoffStep + 1, IDLE_BACKOFF_MS.length - 1);
+          nextDelay = IDLE_BACKOFF_MS[idleBackoffStep];
         }
       }
-
-      if (live.ts && live.ts === lastLiveTs) return;
-      lastLiveTs = live.ts || 0;
-      if (live.traffic) S.traffic = live.traffic;
-      if (typeof live.coreRunning === 'boolean' && S.core) S.core.running = live.coreRunning;
-
-      var merged = live.partial ? mergeLivePartial(live.partial) : false;
-      renderHeaderAndKpis();
-      if (activeTab === 'traffic') renderTrafficTab();
-      if (merged && activeTab === 'nodes') renderNodesTab();
-    } catch (e) { /* ignore transient */ }
+    } catch (e) {
+      idleBackoffStep = Math.min(idleBackoffStep + 1, IDLE_BACKOFF_MS.length - 1);
+      nextDelay = IDLE_BACKOFF_MS[idleBackoffStep];
+    } finally {
+      livePollInFlight = false;
+      scheduleLivePoll(nextDelay);
+    }
   }
 
   function bindEvents() {
@@ -1216,7 +1270,7 @@
           waitMs: 12000,
         },
       ).then(function () {
-        pollLiveSilent();
+        triggerLivePollNow();
       });
     });
 
@@ -1318,7 +1372,17 @@
       }
     } catch (e0) { /* ignore */ }
 
-    setInterval(pollLiveSilent, 1000);
+    document.addEventListener('visibilitychange', function () {
+      if (isPageVisible()) triggerLivePollNow();
+      else clearLivePollTimer();
+    });
+    if (typeof magpie !== 'undefined' && typeof magpie.onVisibility === 'function') {
+      magpie.onVisibility(function (vis) {
+        if (vis && !document.hidden) triggerLivePollNow();
+        else clearLivePollTimer();
+      });
+    }
+    scheduleLivePoll(800);
   }
 
   init();
