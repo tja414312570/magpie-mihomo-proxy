@@ -582,15 +582,6 @@
     );
   }
 
-  function accLiveSpeedHtml(r) {
-    var up = Number(r && r.upSpeed) || 0;
-    var down = Number(r && r.downSpeed) || 0;
-    if (up <= 0 && down <= 0) {
-      return '<span class="mp-muted">' + ((r && r.activeConns) > 0 ? '空闲' : '—') + '</span>';
-    }
-    return '<span class="mp-speed-cell mp-speed-live">↑ ' + fmtSpeed(up) + ' · ↓ ' + fmtSpeed(down) + '</span>';
-  }
-
   function rankMetricValue(r, key) {
     if (!r) return 0;
     if (key === 'download') return Number(r.download) || 0;
@@ -598,6 +589,32 @@
     if (key === 'downSpeed') return Number(r.downSpeed) || 0;
     if (key === 'upSpeed') return Number(r.upSpeed) || 0;
     return (Number(r.upload) || 0) + (Number(r.download) || 0);
+  }
+
+  function accountCardItemHtml(idx, r, opts) {
+    var split = splitAccountLabel(r.accountLabel || r.accountKey);
+    var nodeName = cleanNodeDisplayName(r.targetName || r.targetId || '—');
+    var metaParts = [nodeName];
+    if (r.lastProtocol) metaParts.push(r.lastProtocol);
+    if (opts.showActive && (r.activeConns || 0) > 0) metaParts.push((r.activeConns || 0) + ' 活跃');
+    return (
+      '<div class="mp-rank-item">' +
+        '<div class="mp-rank-row">' +
+          '<div class="mp-rank-left">' +
+            '<span class="mp-rank-num' + (opts.highlight ? ' top' : '') + '">' + (idx + 1) + '</span>' +
+            '<div class="mp-rank-info">' +
+              '<span class="mp-rank-name" title="' + esc(r.accountLabel || r.accountKey) + '">' + esc(split.main) + '</span>' +
+              '<span class="mp-rank-node">' + esc(metaParts.join(' · ')) + '</span>' +
+            '</div>' +
+          '</div>' +
+          '<div class="mp-rank-val">' +
+            '<b class="' + (opts.mainClass || '') + '">' + esc(opts.mainText) + '</b>' +
+            '<span class="mp-rank-sub">' + esc(opts.subText) + '</span>' +
+          '</div>' +
+        '</div>' +
+        '<div class="mp-bar-track"><div class="mp-bar-fill" style="width:' + opts.pct + '%"></div></div>' +
+      '</div>'
+    );
   }
 
   function renderTrafficTab() {
@@ -627,24 +644,27 @@
         if (cb !== ca) return cb - ca;
         return ((Number(b.upload) || 0) + (Number(b.download) || 0)) - ((Number(a.upload) || 0) + (Number(a.download) || 0));
       });
+      var maxLive = liveRows.length ? ((Number(liveRows[0].upSpeed) || 0) + (Number(liveRows[0].downSpeed) || 0)) : 0;
 
-      var liveHtml = liveRows.map(function (r) {
-        var proto = r.lastProtocol ? ' <span class="mp-proto-pill">' + esc(r.lastProtocol) + '</span>' : '';
-        var split = splitAccountLabel(r.accountLabel || r.accountKey);
-        return (
-          '<tr>' +
-            '<td><div class="mp-acc-cell" title="' + esc(r.accountLabel || r.accountKey) + '"><span class="mp-acc-name">' + esc(split.main) + '</span>' + (split.tag ? '<span class="mp-tag">' + esc(split.tag) + '</span>' : '') + '</div></td>' +
-            '<td>' + esc(cleanNodeDisplayName(r.targetName || r.targetId || '—')) + proto + '</td>' +
-            '<td>' + accLiveSpeedHtml(r) + '</td>' +
-            '<td class="mp-num">' + (r.activeConns || 0) + '</td>' +
-          '</tr>'
-        );
+      var liveHtml = liveRows.map(function (r, idx) {
+        var up = Number(r.upSpeed) || 0;
+        var down = Number(r.downSpeed) || 0;
+        var totalSpeed = up + down;
+        var pct = maxLive > 0 && totalSpeed > 0 ? Math.max(3, Math.round((totalSpeed / maxLive) * 100)) : 0;
+        var mainText = totalSpeed > 0 ? fmtSpeed(totalSpeed) : ((r.activeConns || 0) > 0 ? '空闲' : '—');
+        var subText = totalSpeed > 0
+          ? ('↑' + fmtSpeed(up) + ' · ↓' + fmtSpeed(down))
+          : ('总计 ' + fmtBytes((Number(r.upload) || 0) + (Number(r.download) || 0)));
+        return accountCardItemHtml(idx, r, {
+          highlight: idx < 3 && totalSpeed > 0,
+          showActive: true,
+          mainClass: totalSpeed > 0 ? 'mp-speed-live' : 'mp-muted',
+          mainText: mainText,
+          subText: subText,
+          pct: pct,
+        });
       }).join('');
-      $('trafficLiveWrap').innerHTML =
-        '<table class="mp-table">' +
-          '<thead><tr><th>账号</th><th>节点</th><th>实时网速</th><th>活跃</th></tr></thead>' +
-          '<tbody>' + liveHtml + '</tbody>' +
-        '</table>';
+      $('trafficLiveWrap').innerHTML = '<div class="mp-rank-list">' + liveHtml + '</div>';
 
       var isSpeedRank = trafficRankBy === 'upSpeed' || trafficRankBy === 'downSpeed';
       var rankRows = accRows.slice().sort(function (a, b) {
@@ -658,30 +678,18 @@
       var rankHtml = rankRows.map(function (r, idx) {
         var val = rankMetricValue(r, trafficRankBy);
         var pct = maxVal > 0 && val > 0 ? Math.max(3, Math.round((val / maxVal) * 100)) : 0;
-        var split = splitAccountLabel(r.accountLabel || r.accountKey);
-        var nodeName = cleanNodeDisplayName(r.targetName || r.targetId || '—');
         var mainText = isSpeedRank ? fmtSpeed(val) : fmtBytes(val);
         var subText = isSpeedRank
           ? ('总计 ' + fmtBytes((Number(r.upload) || 0) + (Number(r.download) || 0)))
           : ('↑' + fmtBytes(r.upload) + ' · ↓' + fmtBytes(r.download));
-        return (
-          '<div class="mp-rank-item">' +
-            '<div class="mp-rank-row">' +
-              '<div class="mp-rank-left">' +
-                '<span class="mp-rank-num' + (idx < 3 ? ' top' : '') + '">' + (idx + 1) + '</span>' +
-                '<div class="mp-rank-info">' +
-                  '<span class="mp-rank-name" title="' + esc(r.accountLabel || r.accountKey) + '">' + esc(split.main) + '</span>' +
-                  '<span class="mp-rank-node">' + esc(nodeName) + (r.lastProtocol ? ' · ' + esc(r.lastProtocol) : '') + '</span>' +
-                '</div>' +
-              '</div>' +
-              '<div class="mp-rank-val">' +
-                '<b class="' + (isSpeedRank && val > 0 ? 'mp-speed-live' : '') + '">' + mainText + '</b>' +
-                '<span class="mp-rank-sub">' + subText + '</span>' +
-              '</div>' +
-            '</div>' +
-            '<div class="mp-bar-track"><div class="mp-bar-fill" style="width:' + pct + '%"></div></div>' +
-          '</div>'
-        );
+        return accountCardItemHtml(idx, r, {
+          highlight: idx < 3,
+          showActive: false,
+          mainClass: isSpeedRank && val > 0 ? 'mp-speed-live' : '',
+          mainText: mainText,
+          subText: subText,
+          pct: pct,
+        });
       }).join('');
       $('trafficRankWrap').innerHTML = '<div class="mp-rank-list">' + rankHtml + '</div>';
     }
