@@ -18,6 +18,10 @@ Magpie 独立 mihomo 代理插件：自带私有内核托管、真实出口 IP �
 ## 安装
 
 ```powershell
+# 从 npm 安装（推荐）
+magpie plugin add magpie-mihomo-proxy
+
+# 或从 GitHub 安装
 magpie plugin add github:tja414312570/magpie-mihomo-proxy
 ```
 
