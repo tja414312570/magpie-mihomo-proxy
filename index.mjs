@@ -185,10 +185,19 @@ function syncGlobalProxyIfEnabled(store) {
   }
   const url = globalGatewayUrl(store);
   const cur = readMagpieGlobalProxy();
+  const wantPlugin = store.settings.syncPluginProxy ? url : (cur.pluginProxy.includes('u-global:') ? '' : undefined);
+  const wantUpdate = store.settings.syncUpdateProxy ? url : (cur.updateProxy.includes('u-global:') ? '' : undefined);
+  if (
+    cur.proxy === url &&
+    (wantPlugin === undefined || cur.pluginProxy === wantPlugin) &&
+    (wantUpdate === undefined || cur.updateProxy === wantUpdate)
+  ) {
+    return;
+  }
   applyMagpieGlobalProxy({
     proxy: url,
-    pluginProxy: store.settings.syncPluginProxy ? url : (cur.pluginProxy.includes('u-global:') ? '' : undefined),
-    updateProxy: store.settings.syncUpdateProxy ? url : (cur.updateProxy.includes('u-global:') ? '' : undefined),
+    pluginProxy: wantPlugin,
+    updateProxy: wantUpdate,
   });
 }
 
@@ -1171,7 +1180,13 @@ function startWatchdog() {
   if (watchdogTimer) return;
   try {
     const bootStore = loadStore();
-    coreStatus(bootStore).then((st) => syncTrafficStream(bootStore, st.running)).catch(() => {});
+    coreStatus(bootStore)
+      .then((st) => {
+        syncTrafficStream(bootStore, st.running);
+        if (!st.running) restoreGlobalProxy();
+        else syncGlobalProxyIfEnabled(bootStore);
+      })
+      .catch(() => {});
   } catch { /* best effort */ }
 
   watchdogTimer = setInterval(async () => {
@@ -1197,6 +1212,9 @@ function startWatchdog() {
             saveStore(store);
             invalidateStreamContext();
             syncTrafficStream(store, true);
+            syncGlobalProxyIfEnabled(store);
+          } else {
+            restoreGlobalProxy();
           }
         } else {
           restoreGlobalProxy();
@@ -1210,20 +1228,25 @@ function startWatchdog() {
   if (typeof watchdogTimer.unref === 'function') watchdogTimer.unref();
 }
 
-let shutdownHooksRegistered = false;
-function registerShutdownHooks() {
-  if (shutdownHooksRegistered) return;
-  shutdownHooksRegistered = true;
-  const onStop = () => {
+let hostCloseHookRegistered = false;
+function registerHostCloseHook() {
+  if (hostCloseHookRegistered) return;
+  hostCloseHookRegistered = true;
+  let cleanedUp = false;
+  const onHostClose = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
     try { stopTrafficStream(); } catch {}
     try { restoreGlobalProxy(); } catch {}
   };
-  process.once('SIGTERM', onStop);
-  process.once('SIGINT', onStop);
+  if (process.stdin && typeof process.stdin.once === 'function') {
+    process.stdin.once('end', onHostClose);
+    process.stdin.once('close', onHostClose);
+  }
 }
 
 export const MihomoProxyPlugin = async (_input, options = {}) => {
-  registerShutdownHooks();
+  registerHostCloseHook();
   try {
     await runHost(options || {});
   } catch { /* never break plugin init */ }
