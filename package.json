@@ -1,7 +1,7 @@
 {
   "name": "magpie-mihomo-proxy",
   "version": "0.1.3",
-  "description": "Magpie 自定义插件：独立托管 mihomo 内核、订阅管理、单端口共享网关与 Codex/供应商一号一节点代理分配",
+  "description": "Magpie plugin for Windows: standalone mihomo core manager, verified exit-IP deduplication, per-account proxy assignment, and real-time traffic monitoring",
   "type": "module",
   "main": "./index.mjs",
   "files": [
@@ -12,7 +12,8 @@
     "page/style.css",
     "page/app.js",
     "page/icon.svg",
-    "README.md"
+    "README.md",
+    "README.zh-CN.md"
   ],
   "scripts": {
     "build": "node build.mjs",

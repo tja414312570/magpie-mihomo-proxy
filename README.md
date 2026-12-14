@@ -1,51 +1,100 @@
+<div align="center">
+
+<img src="icon.svg" alt="magpie-mihomo-proxy" width="56" height="56" />
+
 # magpie-mihomo-proxy
 
-Magpie 独立 mihomo 代理插件：自带私有内核托管、真实出口 IP 整合、业务连通性检测、Magpie 全局代理联动与 Codex/供应商一号一节点分配。
+Standalone **mihomo** core manager, verified exit-IP node deduplication, per-account proxy assignment, and real-time traffic monitoring plugin for **[Magpie](https://github.com/magpie-community)**.
 
-## 界面预览
+**English** · [简体中文](README.zh-CN.md)
 
-### 一号一节点与防撞 IP 分配
-![代理分配](assets/preview-assign.png)
+</div>
 
-### 账号级实时流量与协议监控
-![流量监控](assets/preview-traffic.png)
+---
 
-### 订阅整合与真实出口 IP / 连通性核验
-![订阅与节点](assets/preview-nodes.png)
+## Features
 
-## 安装
+- **Managed Private Mihomo Core (Windows)**
+  - Auto-discovers kernels in order: `Custom path` → `MIHOMO_EXE` env → plugin `bin/` → common Clash Verge / Clash Party install locations.
+  - Supports manual path configuration, one-click download from `MetaCubeX/mihomo` GitHub Releases, or manual placement.
+  - Launches mihomo as a detached Windows background process via PowerShell (`Start-Process`), kept alive by a 15-second watchdog, and validates PIDs against executable/config paths before signaling.
+- **Subscription & Link Importer**
+  - Imports Clash YAML and Base64 subscription URLs or pasted Clash YAML / `ss://`, `vmess://`, `vless://`, `trojan://`, `hysteria2://` / `hy2://`, `socks5://`, and `http(s)://` share links.
+  - Automatically filters promotional/info nodes and preserves currently bound nodes (`retired` protection) on subscription refresh.
+- **Verified Real Exit-IP Deduplication & Service Probes**
+  - Probes each node's real public exit IP across multiple HTTPS endpoints (never relying on local DNS / TUN Fake-IPs) and merges multi-protocol duplicates sharing the same verified exit IP into `url-test` groups.
+  - Built-in reachability checks (`ChatGPT / Codex`, `Claude`, `Antigravity / Gemini`) plus customizable HTTP(S) probe targets to filter out false-positive nodes.
+- **Per-Account Assignment, Diagnostics & Auto-Failover**
+  - Assigns distinct exit IPs per provider account (`providers.json`) with duplicate-IP warnings, one-click diagnostics/replacement, and optional background auto-failover when Magpie quota updates stall and probes fail.
+  - Supports physical outbound NIC binding (`interface-name`) and isolated public DNS to prevent local TUN loopback leaks.
+- **Event-Driven Traffic Monitoring & Opt-In Global Proxy Sync**
+  - Streams `/connections` over WebSocket with adaptive 0.8s–5s UI polling backoff, collapsible 5-row top lists, and a searchable full connection history subpage.
+  - Optional Magpie global proxy sync (`proxy` / `pluginProxy` / `updateProxy`), **disabled by default**.
+
+---
+
+## Screenshots
+
+### Per-Account Proxy Assignment
+![Per-Account Proxy Assignment](assets/preview-assign.png)
+
+### Live Speed & Traffic Ranking
+![Live Speed and Traffic Ranking](assets/preview-traffic.png)
+
+### Subscriptions, Multi-Protocol Deduplication & Reachability
+![Subscriptions and Nodes](assets/preview-nodes.png)
+
+### Core, Global Sync & Network Settings
+![Core and Network Settings](assets/preview-settings.png)
+
+---
+
+## Installation & Quick Start
 
 ```powershell
-# 从 npm 安装（推荐）
+# Install from npm (recommended)
 magpie plugin add magpie-mihomo-proxy
 
-# 或从 GitHub 安装
+# Or install from GitHub
 magpie plugin add github:tja414312570/magpie-mihomo-proxy
 ```
 
-安装后在 Magpie 侧栏 **Plugins → Mihomo 代理** 中打开。
+Open **Plugins → Mihomo Proxy** (`Mihomo 代理`) in Magpie's sidebar:
 
-## 核心特性
+1. **Kernel**: Confirm auto-detected mihomo in **Settings** (`设置`), specify a custom path, or click **Auto Download Kernel**.
+2. **Subscriptions**: In **Subscriptions & Nodes** (`订阅与节点`), click **+ Import** to add a subscription URL or share links, then run **Test Speed & IP** (`测速并验 IP`).
+3. **Assign**: In **Proxy Assignment** (`代理分配`), toggle **Per-Account** (`按账号分配`), click **Auto Spread** (`自动分配`) for unique exit IPs, and click **Apply** (`应用`).
+4. **Monitor**: Inspect live per-account speeds, cumulative ranking, and full connection history in **Traffic Monitor** (`流量监控`).
 
-- **私有内核管理（脱离外部客户端）**：
-  - 按优先级自动探测：`手动指定路径` → `MIHOMO_EXE` → `插件私有 bin 目录` → `本机常见 Clash Verge / Clash Party 安装位置`。
-  - 未检测到时支持在设置页 **手动指定路径**、**一键从 GitHub 官方 Releases 自动下载**，或按页面提示的官方地址手动下载放置。
-- **订阅与分享链接导入**：
-  - 支持订阅 URL 拉取（兼容 Clash YAML 与 Base64 订阅）或直接粘贴 Clash YAML / `ss://`、`vmess://`、`vless://`、`trojan://`、`hysteria2://` / `hy2://`、`socks5://`、`http://` 分享链接。
-  - 自动过滤广告节点，并在更新订阅时保留仍在绑定中的旧节点（`retired` 保护）。
-- **按真实出口 IP 整合 + 业务连通性检测**：
-  - 测速时支持跨运营商 HTTPS 探测核验每个节点的真实公网出口 IP，仅按真实出口 IP 将重复多协议节点整合成 `url-test` 组（避免被中转域名或本机 TUN Fake-IP 误合并）。
-  - 内置 ChatGPT / Codex、Claude、Antigravity / Gemini 业务连通性检测地址，支持在设置页启用/停用或自由增删自定义地址，精准踢掉假可用节点。
-- **Magpie 深度联动（全局代理 + 异常诊断 + 自动故障转移）**：
-  - **全局代理联动（默认关闭）**：仅在用户主动开启后，接管 Magpie 全局设置里的 `proxy` / `pluginProxy` / `updateProxy`（走内置 `g_global` 智能择优组）。当核心停止时自动还原，若核心在退出后异常消失，则在插件下次启动时自动还原。**注意：禁用或卸载本插件时不会自动运行清理，请在停用或卸载本插件前先点击页面上的「还原（Restore）」按钮**（否则若已开启全局代理同步，Magpie 将继续指向 `127.0.0.1:18280`，并在独立内核退出后无法联网）。
-  - **一号一节点与防撞 IP**：自动分配优先剔除业务不可达节点并严格按独立出口 IP 分配；对 Magpie 额度刷新滞后或目标站不可达的账号支持一键替换与后台自动故障转移。
-- **实时流量监控 & 出站网卡锁定**：
-  - 基于 mihomo `/connections` WebSocket 的事件驱动实时流监控（页面仅在有流量波动或任务进度时按 0.8s–5s 自适应退避刷新），展示各账号累计上下行流量、实际出站协议、最近连接（区分上传、下载、实时速度）及下级全量连接筛选页。
-  - 支持手动指定出站物理网卡（`interface-name`）与独立公共 DNS，避免走入本机其他代理的 TUN 虚拟网卡。
+---
 
-## 本地开发构建
+## Global Proxy Sync & Restore
+
+> [!IMPORTANT]
+> Global proxy sync is **off by default**. When opted in, it sets `proxy` (and optionally `pluginProxy` / `updateProxy`) via `magpie settings` using a pre-edit snapshot for restoration:
+> - Stopping the mihomo core (or next plugin start if the core disappeared) restores your prior settings automatically.
+> - **Because Magpie plugins do not run a cleanup hook on disable or uninstall, click Restore (`还原`) in the plugin UI before disabling or removing this plugin** if global proxy sync is enabled. Otherwise Magpie will keep pointing at `127.0.0.1:18280` once the standalone core is stopped.
+
+---
+
+## Architecture, Ports & Network Scope
+
+| Component | Details |
+| --- | --- |
+| **Local Ports** | `127.0.0.1:18280` (mixed HTTP/SOCKS5 gateway with generated password) and `127.0.0.1:19290` (mihomo controller with generated secret); auto-increments to the next free port if busy and syncs `providers.json`. |
+| **Plugin Data Dir** | `~/.config/magpie/mihomo-proxy/` (`store.json`, `restore-snapshot.json`, `traffic.json`, `bin/`, `runtime/`). |
+| **Magpie Files** | Reads `providers.json`, `logins.json`, `quotas.json`, `limit-notices.json`; writes per-provider `proxy` and `accountProxies` back to `providers.json` (fails closed on parse error) and updates `settings.json` only when global sync is opted in. |
+| **Outbound Requests** | User-configured subscription URLs; `MetaCubeX/mihomo` releases (on explicit kernel download); exit-IP/geo probes (`icanhazip.com`, `checkip.amazonaws.com`, `whatismyip.akamai.com`, `1.1.1.1`, `api.ipify.org`, `geojs.io`); reachability targets (`chatgpt.com`, `api.anthropic.com`, `generativelanguage.googleapis.com` or custom URLs); public DNS (`223.5.5.5`, `119.29.29.29`, `8.8.8.8`). |
+
+---
+
+## Local Development
 
 ```powershell
 node build.mjs
 magpie plugin add <path-to-magpie-mihomo-proxy>
 ```
+
+## License
+
+[MIT](LICENSE)
