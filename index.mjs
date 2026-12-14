@@ -35,11 +35,14 @@ import {
   applyMagpieGlobalProxy,
   applyProviderBindings,
   listProvidersWithAccounts,
+  loginsPath,
+  providersPath,
   readGlobalProxySnapshot,
   readMagpieAccountHealth,
   readMagpieGlobalProxy,
   restoreAllBindings,
   restoreGlobalProxy,
+  settingsPath,
   syncProviderBindingsPort,
 } from './lib/magpie.mjs';
 import { loadTraffic, pollTraffic, resetTraffic, startTrafficStream, stopTrafficStream } from './lib/traffic.mjs';
@@ -58,8 +61,23 @@ const now = () => new Date().toISOString();
 let currentProgress = null;
 let currentPartial = null;
 let testTaskRunning = false;
+let autoBindInFlight = false;
 let lastCompletedAt = 0;
+let lastStateWrittenAt = 0;
+let lastMagpieConfigSig = '';
 const watchdogFailStreaks = new Map(); // "<providerId>:<accountKey>" -> consecutive failure count
+
+function magpieConfigSignature() {
+  return [loginsPath(), providersPath(), settingsPath()]
+    .map((f) => {
+      try {
+        return String(Math.trunc(fs.statSync(f).mtimeMs));
+      } catch {
+        return '0';
+      }
+    })
+    .join('|');
+}
 
 function readJson(file, fallback = {}) {
   try {
@@ -128,12 +146,14 @@ function sanitizeStateForPage(state) {
 }
 
 function writePageStateJs(state) {
+  lastStateWrittenAt = Date.now();
   atomicWriteText(PAGE_STATE_JS, `window.__MIHOMO_PROXY_STATE__ = ${JSON.stringify(sanitizeStateForPage(state))};\n`);
 }
 
 function writeLiveJs({ coreRunning, traffic, progress, partial, completedAt }) {
   const payload = {
     ts: Date.now(),
+    stateTs: lastStateWrittenAt,
     coreRunning: !!coreRunning,
     traffic: traffic || loadTraffic(),
     progress: progress !== undefined ? progress : currentProgress,
@@ -614,6 +634,10 @@ async function executeCommand(cmd, store) {
   const exitChecks = readJson(EXIT_CHECKS_JSON, {});
   const serviceChecks = readJson(SERVICE_CHECKS_JSON, {});
 
+  if (action === 'silent_refresh') {
+    return null;
+  }
+
   if (!action || action === 'refresh' || action === 'traffic_refresh') {
     return { ok: true, message: action === 'traffic_refresh' ? '已刷新实时监控' : '已刷新状态', at: now() };
   }
@@ -642,9 +666,12 @@ async function executeCommand(cmd, store) {
     const mode = cmd.interfaceMode === 'manual' || cmd.interfaceMode === 'none' ? cmd.interfaceMode : 'auto';
     const ifaceName = mode === 'manual' ? String(cmd.interfaceName || '').trim() : '';
     const mergeByIp = cmd.mergeByIp !== false;
+    const autoBindNewAccounts =
+      cmd.autoBindNewAccounts === undefined ? store.settings?.autoBindNewAccounts !== false : cmd.autoBindNewAccounts !== false;
     store.settings = {
       ...store.settings,
       mergeByIp,
+      autoBindNewAccounts,
       interfaceMode: mode,
       interfaceName: ifaceName,
     };
@@ -658,7 +685,7 @@ async function executeCommand(cmd, store) {
     const eff = resolveOutboundInterface(store);
     return {
       ok: true,
-      message: `已保存设置：出站=${eff.label}，同 IP 整合=${mergeByIp ? '开启' : '关闭'}`,
+      message: `已保存设置：出站=${eff.label}，同 IP 整合=${mergeByIp ? '开启' : '关闭'}，新增账号自动绑定=${autoBindNewAccounts ? '开启' : '关闭'}`,
       at: now(),
     };
   }
@@ -937,12 +964,19 @@ async function executeCommand(cmd, store) {
           (v) => v && v !== '__follow__' && v !== 'direct' && v !== '__external__',
         ));
 
+    const curProv = listProvidersWithAccounts().providers.find((x) => x.id === providerId);
+    const knownSet = new Set([
+      ...(curProv?.accounts || []).map((a) => a.key),
+      ...Object.keys(cleanAccountChoices),
+    ]);
+
     store.bindings[providerId] = {
       perAccount,
       proxyNodeId: cleanProxyChoice === '__external__' || cleanProxyChoice === '__follow__' ? '' : cleanProxyChoice,
       accountNodes: Object.fromEntries(
         Object.entries(cleanAccountChoices).filter(([, v]) => v && v !== '__follow__' && v !== 'direct'),
       ),
+      ...(perAccount ? { knownAccountKeys: Array.from(knownSet) } : {}),
     };
     saveStore(store);
 
@@ -1111,6 +1145,7 @@ async function collectState(store, last, error) {
   const fastestDelay = validDelays.length ? Math.min(...validDelays) : null;
   const uniqueExitIps = new Set(enrichedTargets.map((t) => t.exitIp?.ip).filter(Boolean)).size;
 
+  lastMagpieConfigSig = magpieConfigSignature();
   writeLiveJs({ coreRunning: core.running, traffic, progress: currentProgress });
   invalidateStreamContext();
   syncTrafficStream(store, core.running);
@@ -1174,19 +1209,173 @@ export async function runHost(options = {}) {
     error = err?.message || String(err);
   }
 
+  const cmdAction = String(options?.cmd?.action || '');
+  if (!error && cmdAction !== 'restore_bindings' && cmdAction !== 'core_stop') {
+    try {
+      await autoBindNewAccountsIfEnabled(store);
+    } catch { /* best effort auto-bind */ }
+  }
+
   const state = await collectState(store, last, error);
   writeJson(STATE_JSON, state);
   writePageStateJs(state);
   return state;
 }
 
+async function autoBindNewAccountsIfEnabled(store) {
+  if (autoBindInFlight || testTaskRunning) return [];
+  if (store.settings?.autoBindNewAccounts === false) return [];
+  if (!Array.isArray(store.nodes) || store.nodes.length === 0) return [];
+  const kernel = detectKernel(store);
+  if (!kernel.found) return [];
+
+  autoBindInFlight = true;
+  try {
+    const exitChecks = readJson(EXIT_CHECKS_JSON, {});
+    const serviceChecks = readJson(SERVICE_CHECKS_JSON, {});
+    const targets = buildLogicalTargets(store, exitChecks);
+    const activeTargets = targets.filter((t) => !t.retired);
+    if (activeTargets.length === 0) return [];
+
+    const targetMap = new Map(targets.map((t) => [t.id, t]));
+    const userMap = readUserMap();
+    const { providers } = listProvidersWithAccounts();
+
+    const allBoundEntries = [];
+    const pendingProviderApplies = [];
+    let storeDirty = false;
+
+    for (const provider of providers) {
+      const binding = store.bindings?.[provider.id];
+      if (!binding || !binding.perAccount || !binding.accountNodes || Object.keys(binding.accountNodes).length === 0) {
+        continue;
+      }
+
+      const knownSet = new Set(
+        Array.isArray(binding.knownAccountKeys) ? binding.knownAccountKeys : Object.keys(binding.accountNodes),
+      );
+      const curKeys = (provider.accounts || []).map((a) => a.key);
+      const newAccs = (provider.accounts || []).filter(
+        (a) => !knownSet.has(a.key) && !a.proxy && !binding.accountNodes[a.key],
+      );
+
+      if (newAccs.length === 0) {
+        if (Array.isArray(binding.knownAccountKeys)) {
+          const curSet = new Set(curKeys);
+          const nextKnown = Array.from(
+            new Set([...binding.knownAccountKeys.filter((k) => curSet.has(k) || binding.accountNodes[k]), ...curKeys]),
+          );
+          if (
+            nextKnown.length !== binding.knownAccountKeys.length ||
+            nextKnown.some((k, i) => binding.knownAccountKeys[i] !== k)
+          ) {
+            binding.knownAccountKeys = nextKnown;
+            storeDirty = true;
+          }
+        }
+        continue;
+      }
+
+      const usedIps = new Set();
+      const usedTargetCounts = new Map();
+      for (const acc of provider.accounts || []) {
+        const storedTid = binding.accountNodes[acc.key] || choiceFromStoredProxy(acc.proxy, targetMap, userMap, targets);
+        if (!storedTid || storedTid === '__follow__' || storedTid === 'direct' || storedTid === '__external__') continue;
+        usedTargetCounts.set(storedTid, (usedTargetCounts.get(storedTid) || 0) + 1);
+        const t = targetMap.get(storedTid);
+        if (t?.exitIp?.ip) usedIps.add(t.exitIp.ip);
+      }
+
+      const probes = matchProbesForProvider(store.settings?.probeTargets, provider.id);
+      const isHealthy = (t) => {
+        if (probes.length === 0) return true;
+        const svc = aggregateTargetServiceStatus(t, serviceChecks);
+        return !probes.some((pt) => svc[pt.id]?.ok === false);
+      };
+
+      const sortedTargets = activeTargets.slice().sort((a, b) => {
+        const ah = isHealthy(a) ? 0 : 1;
+        const bh = isHealthy(b) ? 0 : 1;
+        if (ah !== bh) return ah - bh;
+        const da = typeof a.bestDelay === 'number' ? a.bestDelay : 999999;
+        const db = typeof b.bestDelay === 'number' ? b.bestDelay : 999999;
+        if (da !== db) return da - db;
+        return String(a.name || '').localeCompare(String(b.name || ''));
+      });
+
+      const assignedKeys = [];
+      for (const acc of newAccs) {
+        let chosen =
+          sortedTargets.find((t) => isHealthy(t) && typeof t.bestDelay === 'number' && t.exitIp?.ip && !usedIps.has(t.exitIp.ip)) ||
+          sortedTargets.find((t) => isHealthy(t) && typeof t.bestDelay === 'number' && (usedTargetCounts.get(t.id) || 0) === 0);
+
+        if (!chosen) {
+          const healthyPool = sortedTargets.filter((t) => isHealthy(t));
+          const pool = healthyPool.length > 0 ? healthyPool : sortedTargets;
+          chosen = pool.slice().sort((a, b) => {
+            const ca = usedTargetCounts.get(a.id) || 0;
+            const cb = usedTargetCounts.get(b.id) || 0;
+            if (ca !== cb) return ca - cb;
+            const da = typeof a.bestDelay === 'number' ? a.bestDelay : 999999;
+            const db = typeof b.bestDelay === 'number' ? b.bestDelay : 999999;
+            return da - db;
+          })[0];
+        }
+        if (!chosen) continue;
+
+        binding.accountNodes[acc.key] = chosen.id;
+        usedTargetCounts.set(chosen.id, (usedTargetCounts.get(chosen.id) || 0) + 1);
+        if (chosen.exitIp?.ip) usedIps.add(chosen.exitIp.ip);
+        assignedKeys.push(acc.key);
+
+        allBoundEntries.push({
+          at: now(),
+          providerId: provider.id,
+          accountKey: acc.key,
+          fromTargetId: '',
+          fromName: '新增账号',
+          toTargetId: chosen.id,
+          toName: chosen.name,
+          reason: '新增账号自动分配独立节点',
+        });
+      }
+
+      binding.knownAccountKeys = Array.from(new Set([...curKeys, ...Object.keys(binding.accountNodes)]));
+      storeDirty = true;
+      if (assignedKeys.length > 0) {
+        pendingProviderApplies.push({ providerId: provider.id, accountKeys: assignedKeys });
+      }
+    }
+
+    if (storeDirty) saveStore(store);
+
+    if (pendingProviderApplies.length > 0) {
+      await ensureCoreAndSyncPort(store, kernel, { exitChecks, serviceChecks });
+      for (const { providerId, accountKeys } of pendingProviderApplies) {
+        const accountUrls = {};
+        for (const k of accountKeys) {
+          accountUrls[k] = proxyUrlForAccount(store, providerId, k);
+        }
+        applyProviderBindings(providerId, { perAccount: true, accountUrls });
+      }
+      appendFailoverLog(allBoundEntries);
+      invalidateStreamContext();
+    }
+
+    return allBoundEntries;
+  } finally {
+    autoBindInFlight = false;
+  }
+}
+
 async function runAutoFailoverTick(store) {
-  if (!store.settings?.autoFailover) return;
+  if (!store.settings?.autoFailover) return false;
   const exitChecks = readJson(EXIT_CHECKS_JSON, {});
   const serviceChecks = readJson(SERVICE_CHECKS_JSON, {});
   const targets = buildLogicalTargets(store, exitChecks);
   const targetMap = new Map(targets.map((t) => [t.id, t]));
   const healthMap = readMagpieAccountHealth(180000).byAccountKey; // >3 min lag
+  let anyReplaced = false;
 
   for (const [providerId, b] of Object.entries(store.bindings || {})) {
     if (!b?.perAccount || !b.accountNodes) continue;
@@ -1220,11 +1409,13 @@ async function runAutoFailoverTick(store) {
         serviceChecks,
         triggerReason: '自动故障转移（额度滞后且连续探测失败）',
       });
+      if ((healRes.replaced || []).length > 0) anyReplaced = true;
       for (const r of healRes.replaced || []) {
         watchdogFailStreaks.delete(`${providerId}:${r.accountKey}`);
       }
     }
   }
+  return anyReplaced;
 }
 
 let watchdogTimer = null;
@@ -1272,6 +1463,7 @@ function syncTrafficStream(store, coreRunning) {
 
 function startWatchdog() {
   if (watchdogTimer) return;
+  if (!lastMagpieConfigSig) lastMagpieConfigSig = magpieConfigSignature();
   try {
     const bootStore = loadStore();
     coreStatus(bootStore)
@@ -1290,10 +1482,11 @@ function startWatchdog() {
     try {
       const store = loadStore();
       const st = await coreStatus(store);
+      let stateChanged = false;
       if (st.running) {
         syncTrafficStream(store, true);
         if (watchdogTick % 4 === 0) {
-          await runAutoFailoverTick(store);
+          stateChanged = await runAutoFailoverTick(store);
         }
       } else {
         syncTrafficStream(store, false);
@@ -1306,12 +1499,21 @@ function startWatchdog() {
             invalidateStreamContext();
             syncTrafficStream(store, true);
             syncGlobalProxyIfEnabled(store);
+            stateChanged = true;
           } else {
             restoreGlobalProxy();
           }
         } else {
           restoreGlobalProxy();
         }
+      }
+      if (!testTaskRunning && (stateChanged || magpieConfigSignature() !== lastMagpieConfigSig)) {
+        const autoBound = await autoBindNewAccountsIfEnabled(store);
+        if (autoBound.length > 0) stateChanged = true;
+        const freshState = await collectState(store, null, null);
+        writeJson(STATE_JSON, freshState);
+        writePageStateJs(freshState);
+        writeLiveJs({ coreRunning: freshState.core?.running, traffic: freshState.traffic, progress: currentProgress });
       }
     } catch { /* retry next tick */ }
     finally {

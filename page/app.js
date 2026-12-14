@@ -32,6 +32,8 @@
   var probeDraft = null;
   var expandedGroups = {};
   var lastLiveTs = 0;
+  var lastStateTs = 0;
+  var lastSilentRefreshAt = 0;
   var progressRunning = false;
   var lastCompletedAt = 0;
   var livePollTimer = null;
@@ -188,14 +190,15 @@
     opts = opts || {};
     if (sending) return false;
     sending = true;
+    var silent = !!opts.silent;
     var waitMs = opts.waitMs || 20000;
     var busyBtn = opts.busyBtn ? $(opts.busyBtn) : null;
     var oldBtnText = busyBtn ? busyBtn.textContent : '';
-    if (busyBtn) {
+    if (busyBtn && !silent) {
       busyBtn.disabled = true;
       if (opts.busyBtnLabel) busyBtn.textContent = opts.busyBtnLabel;
     }
-    showToast(opts.busyText || '正在处理…', null);
+    if (!silent) showToast(opts.busyText || '正在处理…', null);
 
     try {
       var before = S.generatedAt;
@@ -205,14 +208,17 @@
         cmdId: Date.now() + '-' + Math.random().toString(36).slice(2, 9),
       }));
       var deadline = Date.now() + waitMs;
+      var pollMs = silent ? 400 : 800;
       for (;;) {
-        await wait(800);
-        try {
-          var live = await loadLive();
-          if (live && live.progress && live.progress.text) {
-            showToast(live.progress.text, null);
-          }
-        } catch (e0) { /* ignore */ }
+        await wait(pollMs);
+        if (!silent) {
+          try {
+            var live = await loadLive();
+            if (live && live.progress && live.progress.text) {
+              showToast(live.progress.text, null);
+            }
+          } catch (e0) { /* ignore */ }
+        }
         try {
           var next = await loadState();
           if (next.generatedAt && next.generatedAt !== before) {
@@ -228,19 +234,35 @@
       if (opts.clearDraftFor) delete drafts[opts.clearDraftFor];
       if (opts.resetProbeDraft) probeDraft = null;
       render();
-      var ok = !S.error && (!S.last || S.last.ok !== false);
-      showToast(S.last ? S.last.message : (S.error || '完成'), ok);
+      try {
+        var latestLive = await loadLive();
+        if (latestLive && latestLive.stateTs) lastStateTs = latestLive.stateTs;
+      } catch (e3) { /* ignore */ }
+      if (!silent) {
+        var ok = !S.error && (!S.last || S.last.ok !== false);
+        showToast(S.last ? S.last.message : (S.error || '完成'), ok);
+      } else if (S.error) {
+        showToast(S.error, false);
+      }
       return true;
     } catch (e) {
-      showToast('失败: ' + (e && e.message ? e.message : e), false);
+      if (!silent) showToast('失败: ' + (e && e.message ? e.message : e), false);
       return false;
     } finally {
       sending = false;
-      if (busyBtn) {
+      if (busyBtn && !silent) {
         busyBtn.disabled = false;
         if (opts.busyBtnLabel) busyBtn.textContent = oldBtnText;
       }
     }
+  }
+
+  function triggerSilentRefresh() {
+    if (sending || progressRunning || settingsOpen || !isPageVisible()) return;
+    var nowMs = Date.now();
+    if (nowMs - lastSilentRefreshAt < 5000) return;
+    lastSilentRefreshAt = nowMs;
+    sendCmd({ action: 'silent_refresh' }, { silent: true, waitMs: 12000 });
   }
 
   function getProvider(id) {
@@ -654,7 +676,7 @@
     var logs = (S.failoverLog || []).filter(function (l) { return l.providerId === provider.id; });
     if (logs.length > 0) {
       $('failoverLogBox').hidden = false;
-      $('failoverLogSummary').textContent = '故障转移记录（最近 ' + logs.length + ' 条）';
+      $('failoverLogSummary').textContent = '故障转移与自动分配记录（最近 ' + logs.length + ' 条）';
       $('failoverLogList').innerHTML = logs.slice(0, 8).map(function (l) {
         var acc = splitAccountLabel(l.accountKey).main;
         return (
@@ -1132,6 +1154,7 @@
     var eff = netInfo.effectiveInterface || {};
 
     $('mergeByIpToggle').checked = settings.mergeByIp !== false;
+    $('autoBindNewToggle').checked = settings.autoBindNewAccounts !== false;
     $('networkEffectiveHint').textContent =
       '当前生效：' + (eff.label || '自动') + (eff.name ? ' · 直出不走本机 TUN' : '');
 
@@ -1316,6 +1339,20 @@
               render();
               if (S.last) showToast(S.last.message, S.last.ok !== false);
             } catch (e1) { /* ignore */ }
+            idleBackoffStep = 0;
+            nextDelay = 800;
+            return;
+          }
+        }
+
+        if (live.stateTs && live.stateTs !== lastStateTs) {
+          var initStateTs = lastStateTs === 0;
+          lastStateTs = live.stateTs;
+          if (!initStateTs) {
+            try {
+              S = await loadState();
+              render();
+            } catch (e2) { /* ignore */ }
             idleBackoffStep = 0;
             nextDelay = 800;
             return;
@@ -1835,6 +1872,7 @@
           interfaceMode: mode,
           interfaceName: name,
           mergeByIp: $('mergeByIpToggle').checked,
+          autoBindNewAccounts: $('autoBindNewToggle').checked,
         },
         { busyText: '正在保存网卡与整合设置…', busyBtn: 'btnNetworkSave', waitMs: 25000 },
       );
@@ -1870,18 +1908,29 @@
       var initLive = await loadLive();
       if (initLive) {
         lastCompletedAt = initLive.completedAt || 0;
+        lastStateTs = initLive.stateTs || 0;
         renderProgressBox(initLive.progress);
       }
     } catch (e0) { /* ignore */ }
 
+    if (S.generatedAt) triggerSilentRefresh();
+
     document.addEventListener('visibilitychange', function () {
-      if (isPageVisible()) triggerLivePollNow();
-      else clearLivePollTimer();
+      if (isPageVisible()) {
+        triggerLivePollNow();
+        triggerSilentRefresh();
+      } else {
+        clearLivePollTimer();
+      }
     });
     if (typeof magpie !== 'undefined' && typeof magpie.onVisibility === 'function') {
       magpie.onVisibility(function (vis) {
-        if (vis && !document.hidden) triggerLivePollNow();
-        else clearLivePollTimer();
+        if (vis && !document.hidden) {
+          triggerLivePollNow();
+          triggerSilentRefresh();
+        } else {
+          clearLivePollTimer();
+        }
       });
     }
     scheduleLivePoll(800);
