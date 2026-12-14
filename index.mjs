@@ -1,16 +1,20 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_PROBE_TARGETS,
   atomicWriteText,
   buildLogicalTargets,
   dataDir,
+  getDisabledSourceIds,
+  getEnabledNodes,
   getTargetMap,
   loadStore,
   removeSource,
   saveStore,
+  setSourceEnabled,
   upsertSourceNodes,
 } from './lib/store.mjs';
 import { detectKernel, downloadKernel, setCustomKernel } from './lib/kernel.mjs';
@@ -53,6 +57,10 @@ const LAST_CMD_JSON = path.join(dataDir(), 'plugin-last-cmd.json');
 const EXIT_CHECKS_JSON = path.join(dataDir(), 'exit-checks.json');
 const SERVICE_CHECKS_JSON = path.join(dataDir(), 'service-checks.json');
 const FAILOVER_LOG_JSON = path.join(dataDir(), 'failover-log.json');
+const PROBE_JOB_JSON = path.join(dataDir(), 'probe-job.json');
+const PROBE_PARTIAL_JSON = path.join(dataDir(), 'probe-partial.json');
+const PROBE_WORKER_SCRIPT = path.join(HERE, 'lib', 'probe-worker.mjs');
+const PROBE_WORKER_LOG = path.join(dataDir(), 'probe-worker.log');
 const PAGE_STATE_JS = path.join(HERE, 'page', 'state.js');
 const PAGE_LIVE_JS = path.join(HERE, 'page', 'live.js');
 
@@ -62,9 +70,12 @@ let currentProgress = null;
 let currentPartial = null;
 let testTaskRunning = false;
 let autoBindInFlight = false;
+let cmdInFlight = false;
 let lastCompletedAt = 0;
 let lastStateWrittenAt = 0;
+let lastTrafficLiveAt = 0;
 let lastMagpieConfigSig = '';
+let cachedProbePartial = { mtimeMs: 0, data: null };
 const watchdogFailStreaks = new Map(); // "<providerId>:<accountKey>" -> consecutive failure count
 
 function magpieConfigSignature() {
@@ -145,20 +156,161 @@ function sanitizeStateForPage(state) {
   };
 }
 
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function readActiveProbeJob() {
+  const job = readJson(PROBE_JOB_JSON, null);
+  if (!job || typeof job !== 'object') return null;
+  if (job.running) {
+    const nowMs = Date.now();
+    const freshHeartbeat = nowMs - (job.updatedAt || job.startedAt || 0) < 45000;
+    const pidOk = job.pid > 0 ? isPidAlive(job.pid) : nowMs - (job.startedAt || 0) < 12000;
+    if (!freshHeartbeat || !pidOk) {
+      job.running = false;
+      job.progress = null;
+      try { writeJson(PROBE_JOB_JSON, job); } catch {}
+      try { if (fs.existsSync(PROBE_PARTIAL_JSON)) fs.unlinkSync(PROBE_PARTIAL_JSON); } catch {}
+    }
+  }
+  return job;
+}
+
+function isProbeJobRunning() {
+  if (testTaskRunning) return true;
+  const job = readActiveProbeJob();
+  return Boolean(job && job.running);
+}
+
+function readProbePartialCached() {
+  try {
+    const st = fs.statSync(PROBE_PARTIAL_JSON);
+    if (cachedProbePartial.data && cachedProbePartial.mtimeMs === st.mtimeMs) {
+      return cachedProbePartial.data;
+    }
+    const data = JSON.parse(fs.readFileSync(PROBE_PARTIAL_JSON, 'utf8'));
+    cachedProbePartial = { mtimeMs: st.mtimeMs, data };
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+function assertSafeWorkerArg(val, label) {
+  const s = String(val || '');
+  if (!s || /[\r\n\0"]/.test(s)) {
+    throw new Error(`测速进程参数非法: ${label}`);
+  }
+  return s;
+}
+
+function launchDetachedProbeWorker(jobId) {
+  const isBun = typeof Bun !== 'undefined' || /bun/i.test(path.basename(process.execPath));
+  const exe = assertSafeWorkerArg(process.execPath, 'execPath');
+  const script = assertSafeWorkerArg(PROBE_WORKER_SCRIPT, 'workerScript');
+  const safeId = assertSafeWorkerArg(jobId, 'jobId');
+  const safeCwd = assertSafeWorkerArg(HERE, 'cwd');
+  const args = isBun ? ['run', script, safeId] : [script, safeId];
+
+  if (process.platform === 'win32') {
+    const psQ = (s) => `'${String(s).replace(/'/g, "''")}'`;
+    const quoteArg = (a) => (a.includes(' ') || a.includes('\t') || a.includes('\\') ? `"${a}"` : a);
+    const cmdLine = [`"${exe}"`, ...args.map(quoteArg)].join(' ');
+    const psScript = [
+      '$ErrorActionPreference = "Stop"',
+      'try {',
+      '  $startup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly',
+      `  $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = ${psQ(cmdLine)}; CurrentDirectory = ${psQ(safeCwd)}; ProcessStartupInformation = $startup }`,
+      '  if ($r.ReturnValue -eq 0 -and $r.ProcessId -gt 0) { Write-Output $r.ProcessId; exit 0 }',
+      '} catch {}',
+      `$argList = @(${args.map(psQ).join(', ')})`,
+      `$p = Start-Process -FilePath ${psQ(exe)} -ArgumentList $argList -WorkingDirectory ${psQ(safeCwd)} -WindowStyle Hidden -PassThru`,
+      'Write-Output $p.Id',
+    ].join('; ');
+    const res = spawnSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript],
+      { encoding: 'utf8', windowsHide: true, timeout: 15000 },
+    );
+    if (res.error) throw new Error(`启动独立测速进程失败: ${res.error.message}`);
+    if (res.status !== 0) {
+      const detail = `${res.stderr || ''}\n${res.stdout || ''}`.trim();
+      throw new Error(`启动独立测速进程失败: ${detail.slice(0, 240) || `exit ${res.status}`}`);
+    }
+    return Number(String(res.stdout || '').trim()) || 0;
+  }
+
+  const child = spawn(exe, args, { cwd: HERE, detached: true, stdio: 'ignore' });
+  child.unref();
+  return child.pid || 0;
+}
+
+/**
+ * Compute strictly monotonic overall progress across delay / exit / service phases (0..99).
+ */
+export function computeOverallProgress({
+  phase,
+  done = 0,
+  total = 0,
+  checkExits = true,
+  checkServices = true,
+  prevPercent = 0,
+}) {
+  if (phase === 'finalizing') return Math.min(99, Math.max(prevPercent, 99));
+  const wDelay = 20;
+  const wExit = checkExits ? 40 : 0;
+  const wService = checkServices ? 40 : 0;
+  const sum = wDelay + wExit + wService;
+  const wDelayNorm = (wDelay / sum) * 98;
+  const wExitNorm = (wExit / sum) * 98;
+  const wServiceNorm = (wService / sum) * 98;
+  const ratio = total > 0 ? Math.min(1, Math.max(0, done / total)) : 1;
+  let computed = 0;
+  if (phase === 'delay') {
+    computed = Math.round(wDelayNorm * ratio);
+  } else if (phase === 'exit') {
+    computed = Math.round(wDelayNorm + wExitNorm * ratio);
+  } else if (phase === 'service') {
+    computed = Math.round(wDelayNorm + wExitNorm + wServiceNorm * ratio);
+  }
+  return Math.min(99, Math.max(prevPercent, computed));
+}
+
 function writePageStateJs(state) {
   lastStateWrittenAt = Date.now();
   atomicWriteText(PAGE_STATE_JS, `window.__MIHOMO_PROXY_STATE__ = ${JSON.stringify(sanitizeStateForPage(state))};\n`);
 }
 
-function writeLiveJs({ coreRunning, traffic, progress, partial, completedAt }) {
+function writeLiveJs({ coreRunning, traffic, progress, partial, completedAt, fromWorker = false }) {
+  let effProgress = progress !== undefined ? progress : currentProgress;
+  let effPartial = partial !== undefined ? partial : currentPartial;
+  let effCompletedAt = completedAt !== undefined ? completedAt : lastCompletedAt;
+
+  if (!fromWorker) {
+    const job = readActiveProbeJob();
+    if (job?.running) {
+      effProgress = job.progress || effProgress;
+      effPartial = readProbePartialCached() || effPartial;
+    } else if (job?.completedAt) {
+      effCompletedAt = Math.max(effCompletedAt || 0, job.completedAt || 0);
+    }
+  }
+
   const payload = {
     ts: Date.now(),
     stateTs: lastStateWrittenAt,
     coreRunning: !!coreRunning,
     traffic: traffic || loadTraffic(),
-    progress: progress !== undefined ? progress : currentProgress,
-    partial: partial !== undefined ? partial : currentPartial,
-    completedAt: completedAt !== undefined ? completedAt : lastCompletedAt,
+    progress: effProgress || null,
+    partial: effPartial || null,
+    completedAt: effCompletedAt || 0,
   };
   try {
     atomicWriteText(PAGE_LIVE_JS, `window.__MIHOMO_PROXY_LIVE__ = ${JSON.stringify(payload)};\n`);
@@ -492,107 +644,291 @@ async function healProviderAccounts(store, providerId, opts = {}) {
   };
 }
 
-async function runBackgroundTestTask(initialStore, cmd) {
-  const store = initialStore;
+/**
+ * Execute the detached delay / exit-IP / service probe job described in `probe-job.json`.
+ */
+export async function executeProbeJobFromDisk(jobId) {
+  const job = readJson(PROBE_JOB_JSON, null);
+  if (!job || job.jobId !== jobId) return;
+
+  job.running = true;
+  job.pid = process.pid;
+  job.updatedAt = Date.now();
+  writeJson(PROBE_JOB_JSON, job);
+
+  const store = loadStore();
+  const cmd = job.cmd || {};
   const kernel = detectKernel(store);
   const exitChecks = readJson(EXIT_CHECKS_JSON, {});
   const serviceChecks = readJson(SERVICE_CHECKS_JSON, {});
-  const ids = store.nodes.map((n) => n.id);
-  const nodeNameById = new Map(store.nodes.map((n) => [n.id, n.name]));
+
+  const enabledNodes = getEnabledNodes(store);
+  const disabledSources = getDisabledSourceIds(store);
+  if (enabledNodes.length === 0) {
+    const completedAt = Date.now();
+    const errMsg = '当前没有已启用的节点，请先启用或导入订阅';
+    writeJson(PROBE_JOB_JSON, {
+      ...job,
+      running: false,
+      completedAt,
+      updatedAt: completedAt,
+      progress: null,
+      finalOk: false,
+      finalMessage: errMsg,
+    });
+    try { if (fs.existsSync(PROBE_PARTIAL_JSON)) fs.unlinkSync(PROBE_PARTIAL_JSON); } catch {}
+    const stEmpty = await collectState(store, { ok: false, message: errMsg, at: now() }, errMsg);
+    writeJson(STATE_JSON, stEmpty);
+    writePageStateJs(stEmpty);
+    writeLiveJs({ coreRunning: stEmpty.core?.running, traffic: stEmpty.traffic, progress: null, partial: null, completedAt, fromWorker: true });
+    return;
+  }
+
+  const nodePriority = (n) => {
+    if (!Object.prototype.hasOwnProperty.call(store.delays || {}, n.id)) return 0; // untested first
+    if (store.delays[n.id] === null) return 1;
+    return 2;
+  };
+  const orderedNodes = enabledNodes
+    .slice()
+    .sort((a, b) => nodePriority(a) - nodePriority(b));
+  const ids = orderedNodes.map((n) => n.id);
+  const orderRank = new Map(ids.map((id, idx) => [id, idx]));
+  const nodeNameById = new Map(enabledNodes.map((n) => [n.id, n.name]));
+  const shortName = (nid) => String(nodeNameById.get(nid) || nid).split(' | ')[0];
+  const probeShortName = (pt) => String(pt?.name || pt?.id || '').split('/')[0].trim() || pt?.id || '';
+
+  const doExit = cmd.checkExits !== false;
+  const enabledProbes = (store.settings?.probeTargets || DEFAULT_PROBE_TARGETS).filter((p) => p.enabled !== false);
+  const doService = cmd.checkServices !== false && enabledProbes.length > 0;
+  const totalSteps = 1 + (doExit ? 1 : 0) + (doService ? 1 : 0);
 
   const liveDelays = { ...(store.delays || {}) };
   const liveExits = { ...exitChecks };
+  const liveExitFailed = {};
   const liveServices = { ...serviceChecks };
-  currentPartial = { delays: liveDelays, exitChecks: liveExits, serviceChecks: liveServices };
+  const activeMap = new Map();
 
+  let okCount = 0;
+  let deadCount = 0;
+  let exitOkCount = 0;
+  let prevPercent = 0;
   let lastProgressWrite = 0;
-  const reportProgress = (phase, done, total, currentNode, text, force = false) => {
-    const percent = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
-    currentProgress = { running: true, phase, done, total, percent, currentNode: currentNode || '', text };
+
+  const reportProgress = (phase, step, done, total, force = false) => {
+    const percent = computeOverallProgress({
+      phase,
+      done,
+      total,
+      checkExits: doExit,
+      checkServices: doService,
+      prevPercent,
+    });
+    prevPercent = percent;
+
+    let text = `正在处理 (${done}/${total})…`;
+    if (phase === 'delay') {
+      text = `步骤 1/${totalSteps} · 延迟测速 (${done}/${total}) · 可用 ${okCount} / 不通 ${deadCount}`;
+    } else if (phase === 'exit') {
+      text = `步骤 2/${totalSteps} · 核验出口 IP (${done}/${total}) · 已验 ${exitOkCount}`;
+    } else if (phase === 'service') {
+      text = `步骤 ${step}/${totalSteps} · 业务连通检测 (${done}/${total})`;
+    } else if (phase === 'finalizing') {
+      text = '正在整理节点分组并热重载网关…';
+    }
+
+    const activeIds = Array.from(activeMap.keys());
+    const activeDetail = Object.fromEntries([...activeMap.entries()].map(([id, v]) => [id, v.label]));
+    const activeNames = [...activeMap.values()].map((v) => v.name).slice(0, 4);
+
     const t = Date.now();
-    if (force || t - lastProgressWrite >= 250 || done === total) {
+    if (force || t - lastProgressWrite >= 250 || (total > 0 && done === total)) {
       lastProgressWrite = t;
-      writeLiveJs({ coreRunning: true, traffic: loadTraffic(), progress: currentProgress, partial: currentPartial });
+      const progressObj = {
+        running: true,
+        phase,
+        step,
+        totalSteps,
+        done,
+        total,
+        percent,
+        activeIds,
+        activeDetail,
+        activeNames,
+        currentNode: activeNames[0] || '',
+        text,
+      };
+      const partialObj = {
+        delays: liveDelays,
+        exitChecks: liveExits,
+        exitFailed: liveExitFailed,
+        serviceChecks: liveServices,
+      };
+      writeJson(PROBE_JOB_JSON, {
+        ...job,
+        running: true,
+        pid: process.pid,
+        updatedAt: t,
+        progress: progressObj,
+      });
+      writeJson(PROBE_PARTIAL_JSON, partialObj);
+      writeLiveJs({
+        coreRunning: true,
+        traffic: loadTraffic(),
+        progress: progressObj,
+        partial: partialObj,
+        fromWorker: true,
+      });
     }
   };
 
   try {
-    // Stage 1: Latency test
-    reportProgress('delay', 0, ids.length, '', `正在测速 0/${ids.length}…`, true);
+    // Stage 1: Latency test (untested nodes first, flushed incrementally every ~3s)
+    let doneDelay = 0;
+    let lastDelayFlush = Date.now();
+    const pendingDelayFlush = {};
+    reportProgress('delay', 1, 0, ids.length, true);
     const ds = await testDelays(store, ids, {
       concurrency: 10,
+      onStart: (nid) => {
+        activeMap.set(nid, { label: '测速中', name: shortName(nid) });
+        reportProgress('delay', 1, doneDelay, ids.length);
+      },
       onProgress: (done, total, nid, ms) => {
-        liveDelays[nid] = typeof ms === 'number' ? ms : null;
-        const nName = String(nodeNameById.get(nid) || nid).split(' | ')[0];
-        reportProgress('delay', done, total, nName, `正在测速 ${done}/${total} · ${nName}`);
+        activeMap.delete(nid);
+        doneDelay = done;
+        const val = typeof ms === 'number' ? ms : null;
+        liveDelays[nid] = val;
+        pendingDelayFlush[nid] = val;
+        if (val !== null) okCount++;
+        else deadCount++;
+
+        const nowFlush = Date.now();
+        if (nowFlush - lastDelayFlush >= 3000) {
+          lastDelayFlush = nowFlush;
+          try {
+            const curStore = loadStore();
+            const curIds = new Set(curStore.nodes.map((n) => n.id));
+            for (const [k, v] of Object.entries(pendingDelayFlush)) {
+              if (curIds.has(k)) curStore.delays[k] = v;
+              delete pendingDelayFlush[k];
+            }
+            saveStore(curStore);
+          } catch { /* retry next flush */ }
+        }
+        reportProgress('delay', 1, done, total);
       },
     });
+    activeMap.clear();
+    reportProgress('delay', 1, ids.length, ids.length, true);
+
     const latestStore = loadStore();
-    latestStore.delays = { ...latestStore.delays, ...ds };
+    const existingIds = new Set(latestStore.nodes.map((n) => n.id));
+    for (const [nid, val] of Object.entries(ds)) {
+      if (existingIds.has(nid)) latestStore.delays[nid] = val;
+    }
     saveStore(latestStore);
 
-    const okNodes = latestStore.nodes.filter((n) => typeof ds[n.id] === 'number');
-    let exitOkCount = 0;
+    const okNodes = latestStore.nodes
+      .filter((n) => !disabledSources.has(n.sourceId) && typeof ds[n.id] === 'number')
+      .sort((a, b) => (orderRank.get(a.id) ?? 999999) - (orderRank.get(b.id) ?? 999999));
 
     // Stage 2: Exit IP probe
-    if (cmd.checkExits !== false && okNodes.length > 0) {
+    if (doExit && okNodes.length > 0) {
       let cursor = 0;
       let doneExit = 0;
-      reportProgress('exit', 0, okNodes.length, '', `核验出口 IP 0/${okNodes.length}…`, true);
+      let lastExitFlush = 0;
+      reportProgress('exit', 2, 0, okNodes.length, true);
       const probeWorker = async () => {
         for (;;) {
           const idx = cursor++;
           if (idx >= okNodes.length) return;
           const n = okNodes[idx];
-          const nName = String(n.name || n.id).split(' | ')[0];
+          activeMap.set(n.id, { label: '验 IP 中', name: shortName(n.id) });
+          reportProgress('exit', 2, doneExit, okNodes.length);
           try {
             const res = await checkExitIpViaGateway(latestStore, proxyUrlForRawNode(latestStore, n.id));
             liveExits[n.id] = res;
+            delete liveExitFailed[n.id];
             exitOkCount++;
-          } catch { /* ignore individual node failure */ }
-          doneExit++;
-          reportProgress('exit', doneExit, okNodes.length, nName, `核验出口 IP ${doneExit}/${okNodes.length} · ${nName}`);
+          } catch {
+            liveExitFailed[n.id] = true;
+          } finally {
+            activeMap.delete(n.id);
+            doneExit++;
+          }
+          const flushNow = Date.now();
+          if (flushNow - lastExitFlush >= 3000) {
+            lastExitFlush = flushNow;
+            writeJson(EXIT_CHECKS_JSON, liveExits);
+          }
+          reportProgress('exit', 2, doneExit, okNodes.length);
         }
       };
-      await Promise.all(Array.from({ length: Math.min(6, okNodes.length) }, () => probeWorker()));
+      await Promise.all(Array.from({ length: Math.min(8, okNodes.length) }, () => probeWorker()));
+      activeMap.clear();
       writeJson(EXIT_CHECKS_JSON, liveExits);
+      reportProgress('exit', 2, okNodes.length, okNodes.length, true);
     }
 
     // Stage 3: Service reachability probe
-    const enabledProbes = (latestStore.settings?.probeTargets || DEFAULT_PROBE_TARGETS).filter((p) => p.enabled !== false);
-    if (cmd.checkServices !== false && okNodes.length > 0 && enabledProbes.length > 0) {
+    if (doService && okNodes.length > 0) {
+      const serviceStep = doExit ? 3 : 2;
       const tasks = [];
       for (const n of okNodes) {
         for (const pt of enabledProbes) tasks.push({ node: n, probe: pt });
       }
+      const activeSvcCount = new Map();
       let cursor = 0;
       let doneSvc = 0;
-      reportProgress('service', 0, tasks.length, '', `业务连通检测 0/${tasks.length}…`, true);
+      let lastSvcFlush = 0;
+      reportProgress('service', serviceStep, 0, tasks.length, true);
       const svcWorker = async () => {
         for (;;) {
           const idx = cursor++;
           if (idx >= tasks.length) return;
           const { node, probe } = tasks[idx];
-          const nName = String(node.name || node.id).split(' | ')[0];
-          const res = await probeUrlViaGateway(latestStore, proxyUrlForRawNode(latestStore, node.id), probe.url, 5500);
-          if (!liveServices[node.id]) liveServices[node.id] = {};
-          liveServices[node.id][probe.id] = res;
-          doneSvc++;
-          reportProgress(
-            'service',
-            doneSvc,
-            tasks.length,
-            `${nName} (${probe.name})`,
-            `连通性检测 ${doneSvc}/${tasks.length} · ${nName} (${probe.name})`,
-          );
+          activeSvcCount.set(node.id, (activeSvcCount.get(node.id) || 0) + 1);
+          activeMap.set(node.id, { label: probeShortName(probe), name: shortName(node.id) });
+          reportProgress('service', serviceStep, doneSvc, tasks.length);
+
+          try {
+            const res = await probeUrlViaGateway(latestStore, proxyUrlForRawNode(latestStore, node.id), probe.url, 5500);
+            if (!liveServices[node.id]) liveServices[node.id] = {};
+            liveServices[node.id][probe.id] = res;
+          } finally {
+            const left = (activeSvcCount.get(node.id) || 1) - 1;
+            if (left <= 0) {
+              activeSvcCount.delete(node.id);
+              activeMap.delete(node.id);
+            } else {
+              activeSvcCount.set(node.id, left);
+            }
+            doneSvc++;
+          }
+          const flushNow = Date.now();
+          if (flushNow - lastSvcFlush >= 3000) {
+            lastSvcFlush = flushNow;
+            writeJson(SERVICE_CHECKS_JSON, liveServices);
+          }
+          reportProgress('service', serviceStep, doneSvc, tasks.length);
         }
       };
-      await Promise.all(Array.from({ length: Math.min(8, tasks.length) }, () => svcWorker()));
+      await Promise.all(Array.from({ length: Math.min(10, tasks.length) }, () => svcWorker()));
+      activeMap.clear();
       writeJson(SERVICE_CHECKS_JSON, liveServices);
+      reportProgress('service', serviceStep, tasks.length, tasks.length, true);
     }
 
+    // Finalizing
+    activeMap.clear();
+    reportProgress('finalizing', totalSteps, 1, 1, true);
+
     const freshStore = loadStore();
-    freshStore.delays = { ...freshStore.delays, ...ds };
+    const freshIds = new Set(freshStore.nodes.map((n) => n.id));
+    for (const [nid, val] of Object.entries(ds)) {
+      if (freshIds.has(nid)) freshStore.delays[nid] = val;
+    }
     const targetsAfter = buildLogicalTargets(freshStore, liveExits);
     migrateBindingsToMergedTargets(freshStore, targetsAfter);
     saveStore(freshStore);
@@ -603,29 +939,63 @@ async function runBackgroundTestTask(initialStore, cmd) {
 
     const groupCount = targetsAfter.filter((t) => t.isGroup).length;
     const msg =
-      `测速完成：${okNodes.length}/${ids.length} 可用` +
-      (cmd.checkExits !== false ? `，核验 ${exitOkCount} 出口 IP，整合成 ${targetsAfter.length} 组（${groupCount} 多协议组）` : '') +
-      (enabledProbes.length ? `，完成 ${enabledProbes.map((p) => p.name).join('/')} 校验` : '');
+      `测速完成：${okCount}/${ids.length} 可用` +
+      (doExit ? `，核验 ${exitOkCount} 出口 IP，整合成 ${targetsAfter.length} 组（${groupCount} 多协议组）` : '') +
+      (doService ? `，完成 ${enabledProbes.map((p) => p.name).join('/')} 校验` : '');
 
-    currentProgress = null;
-    currentPartial = null;
-    lastCompletedAt = Date.now();
+    const completedAt = Date.now();
+    writeJson(PROBE_JOB_JSON, {
+      ...job,
+      running: false,
+      completedAt,
+      updatedAt: completedAt,
+      progress: null,
+      finalOk: true,
+      finalMessage: msg,
+    });
+    try { if (fs.existsSync(PROBE_PARTIAL_JSON)) fs.unlinkSync(PROBE_PARTIAL_JSON); } catch {}
 
     const finalState = await collectState(freshStore, { ok: true, message: msg, at: now() }, null);
     writeJson(STATE_JSON, finalState);
     writePageStateJs(finalState);
-    writeLiveJs({ coreRunning: true, traffic: finalState.traffic, progress: null, partial: null, completedAt: lastCompletedAt });
+    writeLiveJs({
+      coreRunning: true,
+      traffic: finalState.traffic,
+      progress: null,
+      partial: null,
+      completedAt,
+      fromWorker: true,
+    });
   } catch (err) {
     const errMsg = `测速出错：${err?.message || err}`;
-    currentProgress = null;
-    currentPartial = null;
-    lastCompletedAt = Date.now();
-    const errState = await collectState(store, { ok: false, message: errMsg, at: now() }, errMsg);
+    try {
+      fs.mkdirSync(path.dirname(PROBE_WORKER_LOG), { recursive: true });
+      fs.appendFileSync(PROBE_WORKER_LOG, `[${now()}] ${err?.stack || errMsg}\n`, 'utf8');
+    } catch {}
+    const completedAt = Date.now();
+    writeJson(PROBE_JOB_JSON, {
+      ...job,
+      running: false,
+      completedAt,
+      updatedAt: completedAt,
+      progress: null,
+      finalOk: false,
+      finalMessage: errMsg,
+    });
+    try { if (fs.existsSync(PROBE_PARTIAL_JSON)) fs.unlinkSync(PROBE_PARTIAL_JSON); } catch {}
+
+    const errStore = loadStore();
+    const errState = await collectState(errStore, { ok: false, message: errMsg, at: now() }, errMsg);
     writeJson(STATE_JSON, errState);
     writePageStateJs(errState);
-    writeLiveJs({ coreRunning: errState.core?.running, traffic: errState.traffic, progress: null, partial: null, completedAt: lastCompletedAt });
-  } finally {
-    testTaskRunning = false;
+    writeLiveJs({
+      coreRunning: errState.core?.running,
+      traffic: errState.traffic,
+      progress: null,
+      partial: null,
+      completedAt,
+      fromWorker: true,
+    });
   }
 }
 
@@ -658,6 +1028,9 @@ async function executeCommand(cmd, store) {
         }
       },
     });
+    const downloaded = store.kernel.autoDownloadedPath;
+    Object.assign(store, loadStore());
+    store.kernel.autoDownloadedPath = downloaded;
     saveStore(store);
     return { ok: true, message: `已下载内核 ${res.version} 到 ${res.path}`, at: now() };
   }
@@ -778,10 +1151,11 @@ async function executeCommand(cmd, store) {
 
   if (action === 'source_add') {
     const url = String(cmd.url || '').trim();
-    const { text, userinfo } = await fetchSubscription(url);
+    const { text, userinfo, filename } = await fetchSubscription(url);
     const sourceId = makeSourceId('sub', url);
     const parsed = parseSubscriptionContent(text, sourceId);
-    const name = String(cmd.name || '').trim() || new URL(url).hostname;
+    const name = String(cmd.name || '').trim() || filename || new URL(url).hostname;
+    Object.assign(store, loadStore());
     const result = upsertSourceNodes(
       store,
       { id: sourceId, name, kind: 'url', url, userinfo, updatedAt: now(), error: '' },
@@ -835,29 +1209,78 @@ async function executeCommand(cmd, store) {
     try {
       const { text, userinfo } = await fetchSubscription(src.url);
       const parsed = parseSubscriptionContent(text, src.id);
+      Object.assign(store, loadStore());
+      const curSrc = store.sources.find((s) => s.id === sourceId) || src;
       const res = upsertSourceNodes(
         store,
-        { id: src.id, name: src.name, kind: 'url', url: src.url, userinfo, updatedAt: now(), error: '' },
+        {
+          id: curSrc.id,
+          name: curSrc.name,
+          kind: 'url',
+          url: curSrc.url,
+          enabled: curSrc.enabled !== false,
+          userinfo,
+          updatedAt: now(),
+          error: '',
+        },
         parsed.nodes,
         exitChecks,
       );
       saveStore(store);
       const status = await coreStatus(store);
-      if (status.running) {
+      if (status.running && curSrc.enabled !== false) {
         await ensureCoreAndSyncPort(store, detectKernel(store), { exitChecks, serviceChecks });
         syncGlobalProxyIfEnabled(store);
       }
       return {
         ok: true,
-        message: `订阅「${src.name}」已更新：${res.addedCount} 个节点` +
+        message: `订阅「${curSrc.name}」已更新：${res.addedCount} 个节点` +
           (res.retiredCount ? `（保留 ${res.retiredCount} 个已绑定旧节点）` : ''),
         at: now(),
       };
     } catch (err) {
-      src.error = err?.message || String(err);
-      saveStore(store);
+      Object.assign(store, loadStore());
+      const curSrc = store.sources.find((s) => s.id === sourceId);
+      if (curSrc) {
+        curSrc.error = err?.message || String(err);
+        saveStore(store);
+      }
       throw err;
     }
+  }
+
+  if (action === 'source_toggle') {
+    const sourceId = String(cmd.sourceId || '');
+    const enabled = cmd.enabled !== false;
+    const res = setSourceEnabled(store, sourceId, enabled);
+    saveStore(store);
+
+    const targets = buildLogicalTargets(store, exitChecks);
+    const status = await coreStatus(store);
+    if (targets.length === 0) {
+      if (status.running) await stopCore(store);
+      restoreGlobalProxy();
+      return {
+        ok: true,
+        message: `已禁用「${res.source.name}」（当前无已启用节点，已暂停私有核心）`,
+        at: now(),
+      };
+    }
+    if (status.running || (enabled && Object.keys(store.bindings || {}).length > 0)) {
+      await ensureCoreAndSyncPort(store, detectKernel(store), { exitChecks, serviceChecks });
+      syncGlobalProxyIfEnabled(store);
+    }
+    const keptBoundCount = !enabled
+      ? targets.filter((t) => t.sourceId === sourceId && t.sourceDisabled).length
+      : 0;
+    const note = keptBoundCount > 0
+      ? `（已屏蔽未绑定节点，保留 ${keptBoundCount} 组当前账号正在使用的节点以免断连）`
+      : '';
+    return {
+      ok: true,
+      message: `${enabled ? '已启用' : '已禁用'}订阅「${res.source.name}」（${res.nodeCount} 个节点）${note}`,
+      at: now(),
+    };
   }
 
   if (action === 'source_delete') {
@@ -906,39 +1329,101 @@ async function executeCommand(cmd, store) {
   }
 
   if (action === 'test_delays') {
-    if (testTaskRunning) {
-      return { ok: true, message: '测速任务已在后台进行中…', at: now() };
+    const activeJob = readActiveProbeJob();
+    if (activeJob?.running) {
+      return {
+        ok: true,
+        pending: true,
+        jobId: activeJob.jobId,
+        message: '测速任务已在后台进行中…',
+        at: now(),
+      };
     }
-    const ids = store.nodes.map((n) => n.id);
-    if (ids.length === 0) throw new Error('没有可测速的节点');
+    const ids = getEnabledNodes(store).map((n) => n.id);
+    if (ids.length === 0) throw new Error('当前没有已启用的节点，请先启用或导入订阅');
 
     const kernel = detectKernel(store);
     await ensureCoreAndSyncPort(store, kernel, { exitChecks, serviceChecks });
 
-    testTaskRunning = true;
-    currentProgress = {
+    const jobId = `pj_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    const startedAt = Date.now();
+    const doExit = cmd.checkExits !== false;
+    const enabledProbes = (store.settings?.probeTargets || DEFAULT_PROBE_TARGETS).filter((p) => p.enabled !== false);
+    const doService = cmd.checkServices !== false && enabledProbes.length > 0;
+    const totalSteps = 1 + (doExit ? 1 : 0) + (doService ? 1 : 0);
+
+    const initProgress = {
       running: true,
       phase: 'delay',
+      step: 1,
+      totalSteps,
       done: 0,
       total: ids.length,
       percent: 0,
+      activeIds: [],
+      activeDetail: {},
+      activeNames: [],
       currentNode: '',
-      text: `正在启动测速 0/${ids.length}…`,
+      text: `正在启动独立测速进程（共 ${ids.length} 个节点）…`,
     };
-    currentPartial = {
+    const initPartial = {
       delays: { ...(store.delays || {}) },
       exitChecks: { ...exitChecks },
+      exitFailed: {},
       serviceChecks: { ...serviceChecks },
     };
-    writeLiveJs({ coreRunning: true, traffic: loadTraffic(), progress: currentProgress, partial: currentPartial });
 
-    runBackgroundTestTask(store, cmd).catch(() => {
-      testTaskRunning = false;
-      currentProgress = null;
-      currentPartial = null;
+    writeJson(PROBE_JOB_JSON, {
+      jobId,
+      pid: 0,
+      running: true,
+      startedAt,
+      updatedAt: startedAt,
+      cmd: {
+        checkExits: cmd.checkExits !== false,
+        checkServices: cmd.checkServices !== false,
+      },
+      progress: initProgress,
+    });
+    writeJson(PROBE_PARTIAL_JSON, initPartial);
+    writeLiveJs({
+      coreRunning: true,
+      traffic: loadTraffic(),
+      progress: initProgress,
+      partial: initPartial,
+      fromWorker: true,
     });
 
-    return { ok: true, message: `已开始后台测速（共 ${ids.length} 个节点）…`, at: now() };
+    try {
+      const workerPid = launchDetachedProbeWorker(jobId);
+      if (workerPid > 0) {
+        const curJob = readJson(PROBE_JOB_JSON, null);
+        if (curJob && curJob.jobId === jobId && curJob.running && !curJob.pid) {
+          curJob.pid = workerPid;
+          writeJson(PROBE_JOB_JSON, curJob);
+        }
+      }
+    } catch (err) {
+      writeJson(PROBE_JOB_JSON, {
+        jobId,
+        running: false,
+        startedAt,
+        updatedAt: Date.now(),
+        completedAt: Date.now(),
+        progress: null,
+        finalOk: false,
+        finalMessage: err?.message || String(err),
+      });
+      throw err;
+    }
+
+    return {
+      ok: true,
+      pending: true,
+      jobId,
+      message: `已启动后台测速与出口 IP 核验（共 ${ids.length} 个节点）…`,
+      at: now(),
+    };
   }
 
   if (action === 'diagnose_and_heal') {
@@ -1077,6 +1562,7 @@ async function collectState(store, last, error) {
   const healthMap = readMagpieAccountHealth().byAccountKey;
   const magpieGlobalProxy = readMagpieGlobalProxy();
   const failoverLog = readJson(FAILOVER_LOG_JSON, []);
+  const lastCmdRec = readJson(LAST_CMD_JSON, {});
 
   const enrichedTargets = targets.map((t) => ({
     ...t,
@@ -1132,22 +1618,32 @@ async function collectState(store, last, error) {
     };
   });
 
-  const nodes = (store.nodes || []).map((n) => {
-    const hasTested = store.delays != null && Object.prototype.hasOwnProperty.call(store.delays, n.id);
-    const d = store.delays?.[n.id];
-    return {
-      id: n.id,
-      sourceId: n.sourceId,
-      name: n.name,
-      type: n.type,
-      server: n.server || '',
-      retired: !!n.retired,
-      delay: typeof d === 'number' ? d : (hasTested ? null : undefined),
-      exitIp: exitChecks?.[n.id] || null,
-      serviceStatus: serviceChecks?.[n.id] || {},
-      proxyUrl: proxyUrlForNode(store, n.id),
-    };
-  });
+  const disabledSources = getDisabledSourceIds(store);
+  const keptMemberIds = new Set();
+  for (const t of targets) {
+    for (const m of t.members || []) {
+      if (m?.id) keptMemberIds.add(m.id);
+    }
+  }
+  const nodes = (store.nodes || [])
+    .filter((n) => n && (!disabledSources.has(n.sourceId) || keptMemberIds.has(n.id)))
+    .map((n) => {
+      const hasTested = store.delays != null && Object.prototype.hasOwnProperty.call(store.delays, n.id);
+      const d = store.delays?.[n.id];
+      return {
+        id: n.id,
+        sourceId: n.sourceId,
+        name: n.name,
+        type: n.type,
+        server: n.server || '',
+        retired: !!n.retired,
+        sourceDisabled: disabledSources.has(n.sourceId),
+        delay: typeof d === 'number' ? d : (hasTested ? null : undefined),
+        exitIp: exitChecks?.[n.id] || null,
+        serviceStatus: serviceChecks?.[n.id] || {},
+        proxyUrl: proxyUrlForNode(store, n.id),
+      };
+    });
 
   const { targetNameMap, memberNameMap } = buildNameMaps(store, targets);
   const traffic = core.running
@@ -1173,6 +1669,7 @@ async function collectState(store, last, error) {
 
   return {
     generatedAt: now(),
+    lastCmdId: typeof lastCmdRec?.id === 'string' ? lastCmdRec.id : '',
     kernel,
     core,
     gateway: {
@@ -1218,17 +1715,24 @@ export async function runHost(options = {}) {
     const cmd = options.cmd;
     const done = readJson(LAST_CMD_JSON, {});
     if (cmd && options.cmdId && done.id !== options.cmdId && fresh) {
+      cmdInFlight = true;
       try {
-        last = await executeCommand(cmd, store);
-      } catch (err) {
-        error = err?.message || String(err);
-        last = { ok: false, message: error, at: now() };
+        try {
+          last = await executeCommand(cmd, store);
+        } catch (err) {
+          error = err?.message || String(err);
+          last = { ok: false, message: error, at: now() };
+        }
+        writeJson(LAST_CMD_JSON, { id: options.cmdId, at: Date.now() });
+      } finally {
+        cmdInFlight = false;
       }
-      writeJson(LAST_CMD_JSON, { id: options.cmdId, at: Date.now() });
     }
   } catch (err) {
     error = err?.message || String(err);
   }
+
+  Object.assign(store, loadStore());
 
   const cmdAction = String(options?.cmd?.action || '');
   if (!error && cmdAction !== 'restore_bindings' && cmdAction !== 'core_stop') {
@@ -1244,7 +1748,7 @@ export async function runHost(options = {}) {
 }
 
 async function autoBindNewAccountsIfEnabled(store) {
-  if (autoBindInFlight || testTaskRunning) return [];
+  if (autoBindInFlight || isProbeJobRunning()) return [];
   if (store.settings?.autoBindNewAccounts === false) return [];
   if (!Array.isArray(store.nodes) || store.nodes.length === 0) return [];
   const kernel = detectKernel(store);
@@ -1489,6 +1993,9 @@ function syncTrafficStream(store, coreRunning) {
       secret: store.gateway.secret || '',
       getContext: getStreamContext,
       onUpdate: (traffic) => {
+        const nowMs = Date.now();
+        if (isProbeJobRunning() && nowMs - lastTrafficLiveAt < 1800) return;
+        lastTrafficLiveAt = nowMs;
         writeLiveJs({ coreRunning: true, traffic, progress: currentProgress });
       },
     });
@@ -1512,7 +2019,7 @@ function startWatchdog() {
   } catch { /* best effort */ }
 
   watchdogTimer = setInterval(async () => {
-    if (watchdogBusy) return;
+    if (watchdogBusy || cmdInFlight) return;
     watchdogBusy = true;
     watchdogTick++;
     try {
@@ -1543,10 +2050,18 @@ function startWatchdog() {
           restoreGlobalProxy();
         }
       }
-      if (!testTaskRunning && (stateChanged || magpieConfigSignature() !== lastMagpieConfigSig)) {
+      if (!isProbeJobRunning() && !cmdInFlight && (stateChanged || magpieConfigSignature() !== lastMagpieConfigSig)) {
+        Object.assign(store, loadStore());
         const autoBound = await autoBindNewAccountsIfEnabled(store);
         if (autoBound.length > 0) stateChanged = true;
-        const freshState = await collectState(store, null, null);
+        const lastCmdRec = readJson(LAST_CMD_JSON, {});
+        const keepRecentResult = Date.now() - (lastCmdRec.at || 0) < 10000;
+        const prevState = keepRecentResult ? readJson(STATE_JSON, {}) : {};
+        const freshState = await collectState(
+          store,
+          keepRecentResult ? (prevState.last || null) : null,
+          keepRecentResult ? (prevState.error || null) : null,
+        );
         writeJson(STATE_JSON, freshState);
         writePageStateJs(freshState);
         writeLiveJs({ coreRunning: freshState.core?.running, traffic: freshState.traffic, progress: currentProgress });

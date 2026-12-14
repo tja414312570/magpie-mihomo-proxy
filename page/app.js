@@ -36,6 +36,8 @@
   var lastStateTs = 0;
   var lastSilentRefreshAt = 0;
   var progressRunning = false;
+  var activeProgress = null;
+  var lastProgressSig = '';
   var lastCompletedAt = 0;
   var livePollTimer = null;
   var livePollInFlight = false;
@@ -159,6 +161,9 @@
     $('toastText').textContent = text;
     bar.className = 'mp-toast' + (kind === true ? ' ok' : kind === false ? ' bad' : '');
     bar.hidden = false;
+    if (kind === false) {
+      try { bar.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (e) {}
+    }
     if (kind === true) {
       toastTimer = setTimeout(function () {
         toastTimer = null;
@@ -203,13 +208,15 @@
 
     try {
       var before = S.generatedAt;
+      var sentCmdId = Date.now() + '-' + Math.random().toString(36).slice(2, 9);
       var cur = (await magpie.options.get()) || {};
       await magpie.options.set(Object.assign({}, cur, {
         cmd: cmd,
-        cmdId: Date.now() + '-' + Math.random().toString(36).slice(2, 9),
+        cmdId: sentCmdId,
       }));
       var deadline = Date.now() + waitMs;
       var pollMs = silent ? 400 : 800;
+      var matched = false;
       for (;;) {
         await wait(pollMs);
         if (!silent) {
@@ -222,8 +229,12 @@
         }
         try {
           var next = await loadState();
-          if (next.generatedAt && next.generatedAt !== before) {
+          var idMatched = typeof next.lastCmdId === 'string' && next.lastCmdId !== ''
+            ? next.lastCmdId === sentCmdId
+            : Boolean(next.generatedAt && next.generatedAt !== before);
+          if (idMatched) {
             S = next;
+            matched = true;
             break;
           }
         } catch (e) { /* host reloading */ }
@@ -239,20 +250,31 @@
       try {
         var latestLive = await loadLive();
         if (latestLive && latestLive.stateTs) lastStateTs = latestLive.stateTs;
+        if (latestLive && latestLive.progress && latestLive.progress.running) {
+          renderProgressBox(latestLive.progress);
+        }
       } catch (e3) { /* ignore */ }
+      if (!matched) {
+        if (!silent) showToast('请求超时或后台仍在处理，请稍后点击刷新查看结果', false);
+        return false;
+      }
+      if (S.last && S.last.pending && busyBtn && busyBtn.id === 'btnTestDelays') {
+        progressRunning = true;
+      }
+      var ok = !S.error && (!S.last || S.last.ok !== false);
       if (!silent) {
-        var ok = !S.error && (!S.last || S.last.ok !== false);
-        showToast(S.last ? S.last.message : (S.error || '完成'), ok);
+        var toastKind = (S.last && S.last.pending) ? null : ok;
+        showToast(S.last ? S.last.message : (S.error || '完成'), toastKind);
       } else if (S.error) {
         showToast(S.error, false);
       }
-      return true;
+      return silent ? true : ok;
     } catch (e) {
       if (!silent) showToast('失败: ' + (e && e.message ? e.message : e), false);
       return false;
     } finally {
       sending = false;
-      if (busyBtn && !silent) {
+      if (busyBtn && !silent && !(busyBtn.id === 'btnTestDelays' && progressRunning)) {
         busyBtn.disabled = false;
         if (opts.busyBtnLabel) busyBtn.textContent = oldBtnText;
       }
@@ -403,19 +425,25 @@
     (S.sources || []).forEach(function (s) { sourcesById[s.id] = s.name; });
 
     var grouped = {};
+    var groupOrder = [];
     sortedTargets(S.targets, providerId).forEach(function (t) {
-      var g = sourcesById[t.sourceId] || '节点';
-      if (!grouped[g]) grouped[g] = [];
-      grouped[g].push(t);
+      var gKey = t.sourceId || '__unknown__';
+      if (!grouped[gKey]) {
+        grouped[gKey] = [];
+        groupOrder.push(gKey);
+      }
+      grouped[gKey].push(t);
     });
 
-    Object.keys(grouped).forEach(function (gName) {
+    groupOrder.forEach(function (gKey) {
+      var gName = sourcesById[gKey] || '节点';
       html.push('<optgroup label="' + esc(gName) + '">');
-      grouped[gName].forEach(function (t) {
+      grouped[gKey].forEach(function (t) {
         var shortName = formatPlainNodeName(t.name);
         if (typeof t.bestDelay === 'number') shortName += ' · ' + t.bestDelay + 'ms';
         if (providerId && targetFailsProvider(t, providerId)) shortName += ' (异常)';
-        if (t.retired) shortName += ' (旧)';
+        if (t.sourceDisabled) shortName += ' (订阅已禁用)';
+        else if (t.retired) shortName += ' (旧)';
         html.push(
           '<option value="' + esc(t.id) + '" title="' + esc(t.name) + '"' +
           (selectedVal === t.id ? ' selected' : '') + '>' + esc(shortName) + '</option>',
@@ -959,7 +987,7 @@
     }
   }
 
-  function serviceBadgesHtml(t) {
+  function serviceBadgesHtml(t, activeLabel) {
     var probes = ((S.settings && S.settings.probeTargets) || []).filter(function (p) { return p.enabled !== false; });
     var st = t.serviceStatus || {};
     var pills = [];
@@ -973,6 +1001,9 @@
         esc(shortTitle) + ' ' + (r.ok ? '✓' : '✕') + '</span>',
       );
     });
+    if (activeLabel && activeProgress && activeProgress.running && activeProgress.phase === 'service') {
+      pills.push('<span class="mp-svc-pill testing"><i class="mp-spin sm"></i>' + esc(activeLabel || '检测中') + '</span>');
+    }
     return pills.length ? '<span class="mp-svc-badges">' + pills.join('') + '</span>' : '';
   }
 
@@ -998,17 +1029,29 @@
       $('sourcesList').innerHTML = '';
     } else {
       $('sourcesList').innerHTML = sources.map(function (src) {
+        var enabled = src.enabled !== false;
         var mergedCount = targets.filter(function (t) { return t.sourceId === src.id; }).length;
         var meta = [src.nodeCount + ' 节点'];
-        if (mergedCount !== src.nodeCount) meta.push('整合 ' + mergedCount + ' 组');
+        if (!enabled) meta.push('已禁用');
+        else if (mergedCount !== src.nodeCount) meta.push('整合 ' + mergedCount + ' 组');
         if (src.userinfo) meta.push(src.userinfo);
         if (src.error) meta.push('错误: ' + src.error);
         var refreshBtn = src.kind === 'url'
           ? '<button type="button" class="mp-btn small outline" data-src-refresh="' + esc(src.id) + '">↻ 更新</button>'
           : '';
         return (
-          '<div class="mp-source-row">' +
-            '<div><b>' + esc(src.name) + '</b> <span class="mp-source-sub">· ' + esc(meta.join(' · ')) + '</span></div>' +
+          '<div class="mp-source-row' + (enabled ? '' : ' is-disabled-src') + '">' +
+            '<div class="mp-source-info">' +
+              '<label class="mp-switch mp-switch-compact" title="' + (enabled ? '点击禁用该订阅' : '点击启用该订阅') + '">' +
+                '<input type="checkbox" data-src-toggle="' + esc(src.id) + '"' + (enabled ? ' checked' : '') + '>' +
+                '<i aria-hidden="true"></i>' +
+              '</label>' +
+              '<div class="mp-source-text">' +
+                '<b>' + esc(src.name) + '</b>' +
+                (enabled ? '' : '<span class="mp-tag">已禁用</span>') +
+                ' <span class="mp-source-sub">· ' + esc(meta.join(' · ')) + '</span>' +
+              '</div>' +
+            '</div>' +
             '<div class="mp-actions">' +
               refreshBtn +
               '<button type="button" class="mp-btn small text danger" data-src-del="' + esc(src.id) + '">删除</button>' +
@@ -1020,8 +1063,28 @@
 
     if (targets.length === 0) {
       $('nodesCountMeta').textContent = '';
-      $('nodesTableWrap').innerHTML = '<div class="mp-empty">还没有节点，请点击上方「+ 导入订阅」添加 Clash 订阅或分享链接。</div>';
+      $('nodesTableWrap').innerHTML = sources.length > 0
+        ? '<div class="mp-empty">所有订阅源均已禁用，请开启上方订阅开关后查看节点或测速。</div>'
+        : '<div class="mp-empty">还没有节点，请点击上方「+ 导入订阅」添加 Clash 订阅或分享链接。</div>';
       return;
+    }
+
+    var sourcesById = {};
+    sources.forEach(function (s) { sourcesById[s.id] = s.name; });
+
+    var activeMap = {};
+    if (activeProgress && activeProgress.running) {
+      var actIds = activeProgress.activeIds || [];
+      var actDetail = activeProgress.activeDetail || {};
+      actIds.forEach(function (id) { activeMap[id] = actDetail[id] || '检测中'; });
+    }
+    function targetActiveDetail(t) {
+      if (activeMap[t.id]) return activeMap[t.id];
+      var ms = t.members || [];
+      for (var mi = 0; mi < ms.length; mi++) {
+        if (activeMap[ms[mi].id]) return activeMap[ms[mi].id];
+      }
+      return '';
     }
 
     var nq = nodesFilter.trim().toLowerCase();
@@ -1033,12 +1096,21 @@
       var hay = [
         t.name,
         t.type,
+        sourcesById[t.sourceId],
         t.exitIp && t.exitIp.ip,
         t.exitIp && t.exitIp.country,
         (t.members || []).map(function (m) { return m.name + ' ' + m.type; }).join(' '),
       ].filter(Boolean).join(' ').toLowerCase();
       return hay.indexOf(nq) >= 0;
     });
+
+    if (activeProgress && activeProgress.running) {
+      filteredTargets.sort(function (a, b) {
+        var aa = targetActiveDetail(a) ? 0 : 1;
+        var ba = targetActiveDetail(b) ? 0 : 1;
+        return aa - ba;
+      });
+    }
 
     $('nodesCountMeta').textContent = filteredTargets.length !== targets.length
       ? ('匹配 ' + filteredTargets.length + ' / ' + targets.length + ' 组')
@@ -1055,22 +1127,48 @@
     var rows = [];
     shownTargets.forEach(function (t) {
       var isExp = !!expandedGroups[t.id];
-      var nameCell = t.isGroup
+      var activeLabel = targetActiveDetail(t);
+      var disabledBadge = t.sourceDisabled ? ' <span class="mp-tag">订阅已禁用</span>' : '';
+      var nameCell = (t.isGroup
         ? '<button type="button" class="mp-group-toggle" data-toggle-grp="' + esc(t.id) + '" title="' + esc(t.name) + '">' +
             '<span>' + (isExp ? '▾' : '▸') + '</span>' +
             '<span>' + nodeDisplayHtml(t.name) + '</span>' +
           '</button>'
-        : '<span class="mp-acc-name" title="' + esc(t.name) + '">' + nodeDisplayHtml(t.name) + '</span>';
+        : '<span class="mp-acc-name" title="' + esc(t.name) + '">' + nodeDisplayHtml(t.name) + '</span>') + disabledBadge;
       var protoCell = (t.isGroup
         ? '<span class="mp-proto-pill">' + t.members.length + ' 协议整合</span>' +
           (t.bestMember ? ' <span class="mp-acc-meta">最优 ' + esc(t.bestMember.type) + '</span>' : '')
-        : '<span class="mp-proto-pill muted">' + esc(t.type) + '</span>') + serviceBadgesHtml(t);
+        : '<span class="mp-proto-pill muted">' + esc(t.type) + '</span>') + serviceBadgesHtml(t, activeLabel);
+
+      var latCell;
+      if (activeLabel && activeProgress && activeProgress.phase === 'delay') {
+        latCell = '<span class="mp-testing"><i class="mp-spin"></i>测速中</span>';
+      } else if (activeProgress && activeProgress.running && activeProgress.phase === 'delay' && t.bestDelay === undefined) {
+        latCell = '<span class="mp-waiting"><i class="mp-wait-dot"></i>排队测速</span>';
+      } else {
+        latCell = latencyHtml(t.bestDelay);
+      }
+
+      var ipCell;
+      if (activeLabel && activeProgress && activeProgress.phase === 'exit') {
+        ipCell = '<span class="mp-testing"><i class="mp-spin"></i>验 IP 中</span>';
+      } else if (
+        activeProgress && activeProgress.running && activeProgress.phase === 'exit' &&
+        typeof t.bestDelay === 'number' && !(t.exitIp && t.exitIp.ip) && !t.exitFailed
+      ) {
+        ipCell = '<span class="mp-waiting"><i class="mp-wait-dot"></i>排队验 IP</span>';
+      } else if (t.exitFailed && !(t.exitIp && t.exitIp.ip)) {
+        ipCell = '<span class="mp-lat dead" title="出口 IP 验证失败"><i class="mp-lat-dot"></i>验 IP 失败</span>';
+      } else {
+        ipCell = ipCellHtml(t.id, null);
+      }
+
       rows.push(
-        '<tr>' +
+        '<tr' + (activeLabel ? ' class="mp-row-testing"' : '') + '>' +
           '<td>' + nameCell + '</td>' +
           '<td>' + protoCell + '</td>' +
-          '<td>' + latencyHtml(t.bestDelay) + '</td>' +
-          '<td>' + ipCellHtml(t.id, null) + '</td>' +
+          '<td>' + latCell + '</td>' +
+          '<td>' + ipCell + '</td>' +
         '</tr>',
       );
       if (t.isGroup && isExp) {
@@ -1274,20 +1372,42 @@
   function renderProgressBox(progress) {
     var box = $('probeProgressBox');
     var btn = $('btnTestDelays');
+    var activeRow = $('progressActiveRow');
     if (progress && progress.running) {
+      activeProgress = progress;
       progressRunning = true;
       box.hidden = false;
       $('progressText').textContent = progress.text || '正在测试…';
       var pct = typeof progress.percent === 'number' ? progress.percent : 0;
       $('progressPct').textContent = pct + '%';
       $('progressFill').style.width = pct + '%';
+      if (activeRow) {
+        var names = Array.isArray(progress.activeNames) ? progress.activeNames : [];
+        var totalAct = Array.isArray(progress.activeIds) ? progress.activeIds.length : names.length;
+        if (names.length > 0) {
+          var chips = names.map(function (nm) {
+            return '<span class="mp-active-chip" title="' + esc(nm) + '"><i class="mp-spin sm"></i>' + esc(formatPlainNodeName(nm)) + '</span>';
+          }).join('');
+          var extra = totalAct > names.length ? ('<span class="mp-muted">+' + (totalAct - names.length) + '</span>') : '';
+          activeRow.innerHTML = '<span>正在检测：</span>' + chips + extra;
+          activeRow.hidden = false;
+        } else {
+          activeRow.innerHTML = '';
+          activeRow.hidden = true;
+        }
+      }
       if (btn) {
         btn.disabled = true;
         btn.textContent = '测速中 ' + pct + '%';
       }
     } else {
+      activeProgress = null;
       progressRunning = false;
       box.hidden = true;
+      if (activeRow) {
+        activeRow.innerHTML = '';
+        activeRow.hidden = true;
+      }
       if (btn && !sending) {
         btn.disabled = false;
         btn.textContent = '测速并验 IP';
@@ -1300,6 +1420,7 @@
     var changed = false;
     var delays = partial.delays || {};
     var exits = partial.exitChecks || {};
+    var exitFailed = partial.exitFailed || {};
     var svcs = partial.serviceChecks || {};
 
     S.targets.forEach(function (t) {
@@ -1316,6 +1437,10 @@
           m.exitIp = exits[m.id];
           t.exitIp = exits[m.id];
           t.ip = exits[m.id].ip;
+          t.exitFailed = false;
+          changed = true;
+        } else if (exitFailed[m.id]) {
+          t.exitFailed = true;
           changed = true;
         }
         if (svcs[m.id]) {
@@ -1386,6 +1511,8 @@
           var firstBoot = lastCompletedAt === 0;
           lastCompletedAt = live.completedAt;
           if (!firstBoot || wasRunning) {
+            activeProgress = null;
+            lastProgressSig = '';
             try {
               S = await loadState();
               render();
@@ -1411,20 +1538,30 @@
           }
         }
 
+        var progressSig = progressRunning && activeProgress
+          ? [activeProgress.phase, activeProgress.done, activeProgress.percent, (activeProgress.activeIds || []).join(',')].join('|')
+          : '';
         var changed = Boolean(live.ts && live.ts !== lastLiveTs);
+        var merged = false;
         if (changed) {
           lastLiveTs = live.ts || 0;
           if (live.traffic) S.traffic = live.traffic;
           if (typeof live.coreRunning === 'boolean' && S.core) S.core.running = live.coreRunning;
 
-          var merged = live.partial ? mergeLivePartial(live.partial) : false;
+          merged = live.partial ? mergeLivePartial(live.partial) : false;
           renderHeaderAndKpis();
           if (activeTab === 'traffic') renderTrafficTab();
-          if (merged && activeTab === 'nodes') renderNodesTab();
+        }
+        if (activeTab === 'nodes' && (merged || progressSig !== lastProgressSig || wasRunning !== progressRunning)) {
+          lastProgressSig = progressSig;
+          renderNodesTab();
         }
 
         var hasFlow = Boolean(live.traffic && (live.traffic.upSpeed > 0 || live.traffic.downSpeed > 0));
-        if (progressRunning || changed || hasFlow) {
+        if (progressRunning) {
+          idleBackoffStep = 0;
+          nextDelay = 400;
+        } else if (changed || hasFlow) {
           idleBackoffStep = 0;
           nextDelay = 800;
         } else {
@@ -1728,6 +1865,23 @@
       });
     }
 
+    $('sourcesList').addEventListener('change', function (ev) {
+      var cb = ev.target && ev.target.closest ? ev.target.closest('[data-src-toggle]') : null;
+      if (!cb) return;
+      if (sending || progressRunning) {
+        cb.checked = !cb.checked;
+        showToast(progressRunning ? '测速进行中，请等待完成后再切换订阅状态' : '正在处理上一条操作，请稍候', false);
+        return;
+      }
+      var sid = cb.getAttribute('data-src-toggle');
+      var enabled = cb.checked;
+      cb.disabled = true;
+      sendCmd(
+        { action: 'source_toggle', sourceId: sid, enabled: enabled },
+        { busyText: enabled ? '正在启用订阅并重载网关…' : '正在禁用订阅并清理网关节点…', waitMs: 25000 },
+      );
+    });
+
     $('sourcesList').addEventListener('click', function (ev) {
       var rBtn = ev.target && ev.target.closest ? ev.target.closest('[data-src-refresh]') : null;
       if (rBtn) {
@@ -1828,10 +1982,10 @@
       sendCmd(
         { action: 'test_delays', checkExits: true, checkServices: true },
         {
-          busyText: '正在启动后台测速与连通性检测…',
+          busyText: '正在启动独立测速进程…',
           busyBtn: 'btnTestDelays',
           busyBtnLabel: '启动中…',
-          waitMs: 12000,
+          waitMs: 25000,
         },
       ).then(function () {
         triggerLivePollNow();
@@ -1979,6 +2133,10 @@
         lastCompletedAt = initLive.completedAt || 0;
         lastStateTs = initLive.stateTs || 0;
         renderProgressBox(initLive.progress);
+        if (initLive.progress && initLive.progress.running) {
+          if (initLive.partial) mergeLivePartial(initLive.partial);
+          renderNodesTab();
+        }
       }
     } catch (e0) { /* ignore */ }
 
