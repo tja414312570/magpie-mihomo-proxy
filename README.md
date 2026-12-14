@@ -33,6 +33,24 @@ Standalone **mihomo** core manager, verified exit-IP node deduplication, per-acc
 
 ---
 
+## Production Benchmark & Audit Summary
+
+Measured on real Magpie gateway logs (`10,459` non-probe Codex attempts across a 20-account pool; `47.5h` shared TUN baseline vs `12.1h` on `magpie-mihomo-proxy` with `1` verified exit IP per account):
+
+| Metric | Before | After | Delta |
+| --- | ---: | ---: | --- |
+| Single-attempt `529` overload rate (`2h` cutover window) | 81.2% | **44.6%** | **-36.6 pp** |
+| Avg attempts per completed request (`2h` cutover window) | 5.55 | **1.80** | **-67.6%** |
+| User-visible final `200 OK` rate (`route_id`, high-load vs after) | 95.84% | **98.80%** | **+2.96 pp** |
+| Severe `≥ 10`-attempt retry storms (`12-13` peak vs after) | 45 requests (max 24) | **1 request** (max 11) | **-97.8%** |
+| Proxy & account reliability (`excl. upstream 529 & 499`) | 94.18% (`488` `401` / `14` `429`) | **99.84%** (`0` `401` / `0` `429`) | **+5.66 pp** |
+
+> *Note: Keep global proxy sync off (default) or explicitly bind domestic Chinese providers (e.g. Volcengine, AMD Cloud) to `Direct` so they are never routed overseas.*
+
+👉 **[Read the full production audit & benchmark report](docs/BENCHMARK.md)**
+
+---
+
 ## Screenshots
 
 ### Per-Account Proxy Assignment
