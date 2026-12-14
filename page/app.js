@@ -30,6 +30,7 @@
   var currentProviderId = '';
   var drafts = {};
   var probeDraft = null;
+  var autoBindProvidersDraft = null;
   var expandedGroups = {};
   var lastLiveTs = 0;
   var lastStateTs = 0;
@@ -233,6 +234,7 @@
       }
       if (opts.clearDraftFor) delete drafts[opts.clearDraftFor];
       if (opts.resetProbeDraft) probeDraft = null;
+      if (opts.resetAutoBindDraft) autoBindProvidersDraft = null;
       render();
       try {
         var latestLive = await loadLive();
@@ -426,7 +428,10 @@
 
   function openSettings(open) {
     settingsOpen = !!open;
-    if (!settingsOpen) probeDraft = null;
+    if (!settingsOpen) {
+      probeDraft = null;
+      autoBindProvidersDraft = null;
+    }
     $('mainView').hidden = settingsOpen;
     $('panel-settings').hidden = !settingsOpen;
     scrollToTopInstant();
@@ -1134,6 +1139,51 @@
     }
   }
 
+  function syncAutoBindControls() {
+    var row = $('autoBindProvidersRow');
+    var toggle = $('autoBindNewToggle');
+    if (row && toggle) row.classList.toggle('is-disabled', !toggle.checked);
+  }
+
+  function renderAutoBindProviders() {
+    var settings = S.settings || {};
+    if (!autoBindProvidersDraft) {
+      autoBindProvidersDraft = Array.isArray(settings.autoBindProviders)
+        ? settings.autoBindProviders.slice()
+        : [];
+    }
+    var selectedMap = {};
+    autoBindProvidersDraft.forEach(function (id) { selectedMap[id] = true; });
+
+    var providers = (S.providers || []).slice();
+    var knownIds = {};
+    providers.forEach(function (p) { knownIds[p.id] = true; });
+    autoBindProvidersDraft.forEach(function (id) {
+      if (!knownIds[id]) providers.push({ id: id, name: id, accounts: [] });
+    });
+
+    var listEl = $('autoBindProvidersList');
+    if (listEl) {
+      listEl.innerHTML = providers.length
+        ? providers.map(function (p) {
+            var active = !!selectedMap[p.id];
+            var cnt = (p.accounts || []).length;
+            var meta = cnt ? '<span class="mp-chip-meta">(' + cnt + ')</span>' : '';
+            return '<button type="button" class="mp-pick-chip' + (active ? ' active' : '') + '" data-ab-prov="' + esc(p.id) + '">' +
+              (active ? '✓ ' : '') + esc(p.name || p.id) + meta +
+            '</button>';
+          }).join('')
+        : '<span class="mp-muted">未检测到供应商</span>';
+    }
+
+    var hintEl = $('autoBindProvidersHint');
+    if (hintEl) {
+      hintEl.textContent = autoBindProvidersDraft.length > 0
+        ? ('仅对已选 ' + autoBindProvidersDraft.length + ' 个供应商生效（再次点击可取消，全部取消则恢复不限）')
+        : '未限定，默认对所有已启用「按账号分配」的供应商生效（点击下方标签可指定一个或多个）';
+    }
+  }
+
   function renderSettingsTab() {
     var settings = S.settings || {};
     var gp = S.magpieGlobalProxy || {};
@@ -1155,6 +1205,8 @@
 
     $('mergeByIpToggle').checked = settings.mergeByIp !== false;
     $('autoBindNewToggle').checked = settings.autoBindNewAccounts !== false;
+    renderAutoBindProviders();
+    syncAutoBindControls();
     $('networkEffectiveHint').textContent =
       '当前生效：' + (eff.label || '自动') + (eff.name ? ' · 直出不走本机 TUN' : '');
 
@@ -1862,6 +1914,22 @@
       );
     });
 
+    $('autoBindNewToggle').addEventListener('change', function () {
+      syncAutoBindControls();
+    });
+
+    $('autoBindProvidersList').addEventListener('click', function (ev) {
+      var chip = ev.target && ev.target.closest ? ev.target.closest('[data-ab-prov]') : null;
+      if (!chip) return;
+      var pid = chip.getAttribute('data-ab-prov');
+      if (!pid) return;
+      if (!autoBindProvidersDraft) autoBindProvidersDraft = [];
+      var idx = autoBindProvidersDraft.indexOf(pid);
+      if (idx >= 0) autoBindProvidersDraft.splice(idx, 1);
+      else autoBindProvidersDraft.push(pid);
+      renderAutoBindProviders();
+    });
+
     $('btnNetworkSave').addEventListener('click', function () {
       var val = $('interfaceSelect').value;
       var mode = val === '__none__' ? 'none' : (val.indexOf('nic:') === 0 ? 'manual' : 'auto');
@@ -1873,8 +1941,9 @@
           interfaceName: name,
           mergeByIp: $('mergeByIpToggle').checked,
           autoBindNewAccounts: $('autoBindNewToggle').checked,
+          autoBindProviders: autoBindProvidersDraft || [],
         },
-        { busyText: '正在保存网卡与整合设置…', busyBtn: 'btnNetworkSave', waitMs: 25000 },
+        { busyText: '正在保存网卡与整合设置…', busyBtn: 'btnNetworkSave', waitMs: 25000, resetAutoBindDraft: true },
       );
     });
 

@@ -668,13 +668,31 @@ async function executeCommand(cmd, store) {
     const mergeByIp = cmd.mergeByIp !== false;
     const autoBindNewAccounts =
       cmd.autoBindNewAccounts === undefined ? store.settings?.autoBindNewAccounts !== false : cmd.autoBindNewAccounts !== false;
+    const autoBindProviders = Array.isArray(cmd.autoBindProviders)
+      ? Array.from(new Set(cmd.autoBindProviders.map((x) => String(x || '').trim()).filter(Boolean)))
+      : (Array.isArray(store.settings?.autoBindProviders) ? store.settings.autoBindProviders : []);
     store.settings = {
       ...store.settings,
       mergeByIp,
       autoBindNewAccounts,
+      autoBindProviders,
       interfaceMode: mode,
       interfaceName: ifaceName,
     };
+    if (autoBindProviders.length > 0) {
+      const curProviders = listProvidersWithAccounts().providers;
+      for (const pid of autoBindProviders) {
+        if (!store.bindings[pid]) {
+          const prov = curProviders.find((x) => x.id === pid);
+          store.bindings[pid] = {
+            perAccount: false,
+            proxyNodeId: '',
+            accountNodes: {},
+            knownAccountKeys: (prov?.accounts || []).map((a) => a.key),
+          };
+        }
+      }
+    }
     saveStore(store);
 
     const status = await coreStatus(store);
@@ -683,9 +701,12 @@ async function executeCommand(cmd, store) {
       syncGlobalProxyIfEnabled(store);
     }
     const eff = resolveOutboundInterface(store);
+    const bindScope = !autoBindNewAccounts
+      ? '关闭'
+      : (autoBindProviders.length > 0 ? `开启（仅 ${autoBindProviders.join('、')}）` : '开启（全部按账号供应商）');
     return {
       ok: true,
-      message: `已保存设置：出站=${eff.label}，同 IP 整合=${mergeByIp ? '开启' : '关闭'}，新增账号自动绑定=${autoBindNewAccounts ? '开启' : '关闭'}`,
+      message: `已保存设置：出站=${eff.label}，同 IP 整合=${mergeByIp ? '开启' : '关闭'}，新增账号自动绑定=${bindScope}`,
       at: now(),
     };
   }
@@ -1240,15 +1261,29 @@ async function autoBindNewAccountsIfEnabled(store) {
     const targetMap = new Map(targets.map((t) => [t.id, t]));
     const userMap = readUserMap();
     const { providers } = listProvidersWithAccounts();
+    const selectedProviders = Array.isArray(store.settings?.autoBindProviders)
+      ? store.settings.autoBindProviders.filter(Boolean)
+      : [];
+    const hasProviderFilter = selectedProviders.length > 0;
+    const selectedSet = new Set(selectedProviders);
 
     const allBoundEntries = [];
     const pendingProviderApplies = [];
     let storeDirty = false;
 
     for (const provider of providers) {
-      const binding = store.bindings?.[provider.id];
-      if (!binding || !binding.perAccount || !binding.accountNodes || Object.keys(binding.accountNodes).length === 0) {
-        continue;
+      let binding = store.bindings?.[provider.id];
+      if (hasProviderFilter) {
+        if (!selectedSet.has(provider.id)) continue;
+        if (!binding) {
+          binding = { perAccount: true, proxyNodeId: '', accountNodes: {}, knownAccountKeys: [] };
+          store.bindings[provider.id] = binding;
+        }
+        if (!binding.accountNodes) binding.accountNodes = {};
+      } else {
+        if (!binding || !binding.perAccount || !binding.accountNodes || Object.keys(binding.accountNodes).length === 0) {
+          continue;
+        }
       }
 
       const knownSet = new Set(
@@ -1343,6 +1378,7 @@ async function autoBindNewAccountsIfEnabled(store) {
       binding.knownAccountKeys = Array.from(new Set([...curKeys, ...Object.keys(binding.accountNodes)]));
       storeDirty = true;
       if (assignedKeys.length > 0) {
+        binding.perAccount = true;
         pendingProviderApplies.push({ providerId: provider.id, accountKeys: assignedKeys });
       }
     }

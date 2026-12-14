@@ -666,6 +666,40 @@ textarea { resize: vertical; font-family: var(--magpie-code, ui-monospace, Conso
   align-items: stretch;
   gap: 10px;
 }
+.mp-setting-row.is-disabled {
+  opacity: .45;
+  pointer-events: none;
+}
+.mp-chip-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.mp-pick-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--mp-line);
+  background: var(--mp-card);
+  color: var(--mp-fg);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background .12s, border-color .12s, color .12s;
+}
+.mp-pick-chip:hover { background: var(--mp-soft); }
+.mp-pick-chip.active {
+  background: var(--mp-fg);
+  color: var(--mp-card);
+  border-color: var(--mp-fg);
+  font-weight: 500;
+}
+.mp-pick-chip .mp-chip-meta {
+  opacity: .68;
+  font-size: 11px;
+}
 .mp-setting-desc {
   display: flex;
   flex-direction: column;
