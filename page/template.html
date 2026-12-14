@@ -4,15 +4,16 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Mihomo 代理</title>
-  <link rel="stylesheet" href="style.css">
   <script src="_magpie/bridge.js"></script>
+  <link rel="stylesheet" href="style.css">
   <script src="app.js" defer></script>
 </head>
 <body>
   <main id="app">
-    <header class="mp-head">
-      <div class="mp-brand">
-        <span class="mp-logo" aria-hidden="true">
+    <!-- 顶部状态主卡（对齐官方「网关」页） -->
+    <section class="mp-hero-card">
+      <div class="mp-hero-left">
+        <span class="mp-hero-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <path d="M4.5 12H8.5"/>
             <path d="M11.8 12C14.2 12 14.8 6.5 17.8 6.5"/>
@@ -25,53 +26,28 @@
             <circle cx="19.2" cy="17.5" r="1.5" fill="currentColor" stroke="none"/>
           </svg>
         </span>
-        <div>
-          <h1>Mihomo 代理</h1>
-          <p class="mp-sub">联动 Magpie 全局代理 · 业务连通校验 · 一号一节点</p>
+        <div class="mp-hero-info">
+          <div class="mp-hero-title-row">
+            <span class="mp-hero-title">Mihomo 代理</span>
+            <span id="coreBadge" class="mp-status-text"><i class="mp-dot"></i>载入中…</span>
+          </div>
+          <p class="mp-hero-meta" id="heroMeta">—</p>
         </div>
       </div>
-      <div class="mp-head-right">
-        <span id="coreBadge" class="mp-chip"><i class="mp-dot"></i>载入中…</span>
-        <button type="button" class="mp-btn ghost" id="btnCoreToggle">启动</button>
-        <button type="button" class="mp-icon-btn" id="btnRefresh" title="刷新状态" aria-label="刷新状态">↻</button>
-        <button type="button" class="mp-icon-btn" id="btnOpenSettings" title="核心与联动设置" aria-label="核心与联动设置">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" width="15" height="15">
-            <circle cx="12" cy="12" r="3"/>
-            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
-          </svg>
+      <div class="mp-hero-actions">
+        <button type="button" class="mp-btn outline" id="btnCoreToggle">启动核心</button>
+        <button type="button" class="mp-btn text" id="btnRefresh" title="刷新状态" aria-label="刷新状态">↻ 刷新</button>
+        <button type="button" class="mp-btn text mp-settings-btn" id="btnOpenSettings" title="核心与联动设置" aria-label="核心与联动设置">
+          设置
           <span id="settingsDot" class="mp-badge-dot" hidden></span>
         </button>
       </div>
-    </header>
+    </section>
 
     <div id="kernelAlert" class="mp-alert" hidden>
       <span>未检测到可用的 mihomo 内核，请先指定路径或自动下载。</span>
       <button type="button" class="mp-btn small primary" id="btnGoKernel">前往配置 →</button>
     </div>
-
-    <!-- 轻薄指标带 -->
-    <section class="mp-metrics" id="kpiStrip">
-      <div class="mp-metric">
-        <span class="mp-metric-label">已分配账号</span>
-        <strong class="mp-metric-val" id="kpiAssigned">—</strong>
-        <span class="mp-metric-sub" id="kpiAssignedSub">—</span>
-      </div>
-      <div class="mp-metric">
-        <span class="mp-metric-label">独立出口</span>
-        <strong class="mp-metric-val" id="kpiNodes">—</strong>
-        <span class="mp-metric-sub" id="kpiNodesSub">—</span>
-      </div>
-      <div class="mp-metric">
-        <span class="mp-metric-label">累计流量</span>
-        <strong class="mp-metric-val" id="kpiTraffic">—</strong>
-        <span class="mp-metric-sub" id="kpiTrafficSub">—</span>
-      </div>
-      <div class="mp-metric">
-        <span class="mp-metric-label">出站与全局</span>
-        <strong class="mp-metric-val" id="kpiNic">—</strong>
-        <span class="mp-metric-sub" id="kpiNicSub">—</span>
-      </div>
-    </section>
 
     <div id="toastBar" class="mp-toast" hidden>
       <span id="toastText"></span>
@@ -92,9 +68,9 @@
     <div id="mainView">
       <nav class="mp-nav" aria-label="视图切换">
         <div class="mp-seg" role="tablist">
-          <button type="button" class="mp-seg-btn active" data-tab="assign" role="tab">代理分配</button>
-          <button type="button" class="mp-seg-btn" data-tab="traffic" role="tab">流量监控</button>
-          <button type="button" class="mp-seg-btn" data-tab="nodes" role="tab">订阅与节点</button>
+          <button type="button" class="mp-seg-btn active" data-tab="assign" role="tab" aria-selected="true">代理分配</button>
+          <button type="button" class="mp-seg-btn" data-tab="traffic" role="tab" aria-selected="false">流量监控</button>
+          <button type="button" class="mp-seg-btn" data-tab="nodes" role="tab" aria-selected="false">订阅与节点</button>
         </div>
       </nav>
 
@@ -115,21 +91,27 @@
           </div>
           <div class="mp-toolbar-right">
             <span id="dirtyBadge" class="mp-dirty" hidden>未保存</span>
-            <button type="button" class="mp-btn ghost" id="btnAutoSpread">⚡ 自动分配</button>
-            <button type="button" class="mp-btn ghost" id="btnRestore">还原</button>
+            <button type="button" class="mp-btn small text" id="btnDiscardDraft" hidden>放弃修改</button>
+            <button type="button" class="mp-btn text" id="btnAutoSpread">自动分配</button>
+            <button type="button" class="mp-btn text" id="btnRestore">还原</button>
             <button type="button" class="mp-btn primary" id="btnApply">应用</button>
           </div>
+        </div>
+
+        <div id="assignSearchBar" class="mp-inline-search" hidden>
+          <input type="search" id="assignFilterInput" class="mp-filter-input" placeholder="筛选账号、节点或 IP…">
+          <span class="mp-muted" id="assignFilterMeta"></span>
         </div>
 
         <div id="accountIssueBar" class="mp-issue-bar" hidden>
           <span id="accountIssueText">检测到账号异常</span>
           <div class="mp-actions">
-            <button type="button" class="mp-btn small ghost" id="btnDiagnose">复测异常</button>
-            <button type="button" class="mp-btn small primary" id="btnHeal">⚡ 一键替换异常代理</button>
+            <button type="button" class="mp-btn small outline" id="btnDiagnose">复测异常</button>
+            <button type="button" class="mp-btn small primary" id="btnHeal">一键替换异常代理</button>
           </div>
         </div>
 
-        <div id="assignTableWrap" class="mp-surface"></div>
+        <div id="assignTableWrap" class="mp-card"></div>
 
         <details id="failoverLogBox" class="mp-log-details" hidden>
           <summary id="failoverLogSummary">最近故障转移记录</summary>
@@ -142,76 +124,78 @@
         <div id="trafficMain">
           <div class="mp-section-head">
             <div class="mp-title-inline">
-              <h2>账号流量分布</h2>
-              <span id="liveIndicator" class="mp-live-pill" hidden><i class="mp-dot"></i>事件驱动 · 实时</span>
+              <span class="mp-sec-label">账号流量分布</span>
+              <span id="liveIndicator" class="mp-live-pill" hidden><i class="mp-dot"></i>实时</span>
               <span class="mp-muted" id="trafficSummary">暂无流量记录</span>
             </div>
             <div class="mp-actions">
-              <button type="button" class="mp-btn ghost" id="btnTrafficRefresh">↻ 刷新</button>
-              <button type="button" class="mp-btn ghost danger" id="btnTrafficReset">清零</button>
+              <button type="button" class="mp-btn text" id="btnTrafficRefresh">↻ 刷新</button>
+              <button type="button" class="mp-btn text danger" id="btnTrafficReset">清零</button>
             </div>
           </div>
           <div class="mp-traffic-grid">
             <div class="mp-traffic-col">
               <div class="mp-col-head">
-                <span class="mp-col-title">实时网速</span>
-                <span class="mp-muted">最快排最前</span>
+                <span class="mp-sec-label">实时网速</span>
+                <span class="mp-muted" id="liveColHint">当前空闲</span>
               </div>
-              <div id="trafficLiveWrap" class="mp-surface"></div>
+              <div id="trafficLiveWrap" class="mp-card"></div>
             </div>
             <div class="mp-traffic-col">
               <div class="mp-col-head">
-                <span class="mp-col-title">流量排行</span>
+                <span class="mp-sec-label">流量排行</span>
                 <div class="mp-rank-filters" id="trafficRankFilters">
                   <button type="button" class="mp-rank-btn active" data-rank="total">总流量</button>
                   <button type="button" class="mp-rank-btn" data-rank="download">下载</button>
                   <button type="button" class="mp-rank-btn" data-rank="upload">上传</button>
-                  <button type="button" class="mp-rank-btn" data-rank="downSpeed">下载速度</button>
-                  <button type="button" class="mp-rank-btn" data-rank="upSpeed">上传速度</button>
                 </div>
               </div>
-              <div id="trafficRankWrap" class="mp-surface"></div>
+              <div id="trafficRankWrap" class="mp-card"></div>
             </div>
           </div>
 
           <div class="mp-section-head mp-mt">
-            <div>
-              <h2>最近连接</h2>
-              <p class="mp-muted">实时区分上传、下载与当前速率（最近 5 条）</p>
+            <div class="mp-title-inline">
+              <span class="mp-sec-label">最近连接</span>
+              <span class="mp-muted">最近 5 条记录</span>
             </div>
-            <button type="button" class="mp-btn ghost" id="btnShowAllConns" hidden>查看全部记录 →</button>
+            <button type="button" class="mp-btn text" id="btnShowAllConns" hidden>查看全部 ›</button>
           </div>
-          <div id="trafficRecentWrap" class="mp-surface"></div>
+          <div id="trafficRecentWrap" class="mp-card"></div>
         </div>
 
         <div id="trafficSubpage" hidden>
           <div class="mp-subpage-head">
-            <button type="button" class="mp-btn ghost" id="btnBackTraffic">← 返回</button>
-            <h2>全部连接记录</h2>
+            <button type="button" class="mp-btn text" id="btnBackTraffic">‹ 返回</button>
+            <span class="mp-subpage-title">全部连接记录</span>
             <div class="mp-actions mp-grow-right">
-              <input type="text" id="connFilterInput" class="mp-filter-input" placeholder="筛选账号、域名或节点…">
-              <button type="button" class="mp-btn ghost" id="btnSubRefresh">↻ 刷新</button>
-              <button type="button" class="mp-btn ghost danger" id="btnSubReset">清零</button>
+              <div class="mp-rank-filters" id="connActiveFilter">
+                <button type="button" class="mp-rank-btn active" data-active-filter="all">全部</button>
+                <button type="button" class="mp-rank-btn" data-active-filter="active">仅活跃</button>
+              </div>
+              <input type="search" id="connFilterInput" class="mp-filter-input" placeholder="筛选账号、域名或节点…">
+              <button type="button" class="mp-btn text" id="btnSubRefresh">↻ 刷新</button>
+              <button type="button" class="mp-btn text danger" id="btnSubReset">清零</button>
             </div>
           </div>
-          <div id="trafficHistoryWrap" class="mp-surface"></div>
+          <div id="trafficHistoryWrap" class="mp-card"></div>
         </div>
       </section>
 
       <!-- Tab 3: 订阅与节点 -->
       <section id="panel-nodes" class="mp-panel" hidden>
         <div class="mp-section-head">
-          <div>
-            <h2>订阅与节点库</h2>
-            <p class="mp-muted">按真实出口 IP 整合，测速时同步核验所配置的业务目标连通性</p>
+          <div class="mp-title-inline">
+            <span class="mp-sec-label">订阅源</span>
+            <span class="mp-muted">按真实出口 IP 自动整合，测速时同步核验业务连通性</span>
           </div>
           <div class="mp-actions">
-            <button type="button" class="mp-btn ghost" id="btnToggleImport">+ 导入订阅</button>
-            <button type="button" class="mp-btn primary" id="btnTestDelays">⚡ 测速并验 IP</button>
+            <button type="button" class="mp-btn outline" id="btnToggleImport">+ 导入订阅</button>
+            <button type="button" class="mp-btn primary" id="btnTestDelays">测速并验 IP</button>
           </div>
         </div>
 
-        <div id="importDrawer" class="mp-drawer" hidden>
+        <div id="importDrawer" class="mp-card mp-drawer" hidden>
           <div class="mp-tabs">
             <button type="button" class="mp-tab active" data-import-tab="url">订阅链接</button>
             <button type="button" class="mp-tab" data-import-tab="paste">粘贴 YAML / 分享链接</button>
@@ -240,126 +224,167 @@
         </div>
 
         <div id="sourcesList" class="mp-sources"></div>
-        <div id="nodesTableWrap" class="mp-surface mp-mt"></div>
+        <div class="mp-section-head mp-mt">
+          <div class="mp-title-inline">
+            <span class="mp-sec-label">节点列表</span>
+            <span class="mp-muted" id="nodesCountMeta"></span>
+          </div>
+          <div class="mp-actions">
+            <div class="mp-rank-filters" id="nodesStatusFilters">
+              <button type="button" class="mp-rank-btn active" data-node-filter="all">全部</button>
+              <button type="button" class="mp-rank-btn" data-node-filter="ok">可用</button>
+              <button type="button" class="mp-rank-btn" data-node-filter="bad">异常</button>
+            </div>
+            <input type="search" id="nodesFilterInput" class="mp-filter-input" placeholder="筛选节点、协议或 IP…">
+          </div>
+        </div>
+        <div id="nodesTableWrap" class="mp-card"></div>
       </section>
     </div>
 
-    <!-- 独立设置视图（通过右上角 ⚙ 进入） -->
+    <!-- 独立设置视图（通过右上角 设置 进入） -->
     <section id="panel-settings" class="mp-panel" hidden>
       <div class="mp-subpage-head">
-        <button type="button" class="mp-btn ghost" id="btnBackFromSettings">← 返回</button>
-        <h2>核心与 Magpie 联动设置</h2>
+        <button type="button" class="mp-btn text" id="btnBackFromSettings">‹ 返回</button>
+        <span class="mp-subpage-title">核心与联动设置</span>
       </div>
 
       <!-- 1. Magpie 全局代理联动 -->
-      <div class="mp-setting-group">
-        <div class="mp-section-head">
-          <div>
-            <h2>Magpie 全局代理联动</h2>
-            <p class="mp-muted" id="globalProxyHint">同步到 Magpie 设置里的全局代理，未单独指定节点的供应商和更新将直接走此网关</p>
-          </div>
-          <button type="button" class="mp-btn primary" id="btnGlobalProxySave">保存并同步</button>
+      <div class="mp-setting-block">
+        <div class="mp-block-head">
+          <span class="mp-sec-label">MAGPIE 全局代理联动</span>
+          <button type="button" class="mp-btn small outline" id="btnGlobalProxySave">保存并同步</button>
         </div>
-        <div class="mp-row">
-          <label class="mp-field">
-            <span>接管模式</span>
-            <select id="globalProxyModeSelect">
-              <option value="auto">自动择优（推荐）</option>
-              <option value="manual">指定单个节点</option>
-              <option value="off">不接管全局代理</option>
-            </select>
-          </label>
-          <label class="mp-field mp-grow" id="globalProxyTargetField" hidden>
-            <span>指定全局节点</span>
-            <select id="globalProxyTargetSelect"></select>
-          </label>
-          <label class="mp-switch">
-            <input type="checkbox" id="syncPluginProxyToggle">
-            <i aria-hidden="true"></i>
-            <span>同步插件代理</span>
-          </label>
-          <label class="mp-switch">
-            <input type="checkbox" id="syncUpdateProxyToggle">
-            <i aria-hidden="true"></i>
-            <span>同步更新代理</span>
-          </label>
+        <div class="mp-card mp-setting-card">
+          <div class="mp-setting-row">
+            <div class="mp-setting-desc">
+              <b>接管模式</b>
+              <span class="mp-muted" id="globalProxyHint">未单独指定节点的供应商可随全局代理走此网关</span>
+            </div>
+            <div class="mp-setting-ctrl">
+              <select id="globalProxyModeSelect" class="mp-compact-select">
+                <option value="auto">自动择优（推荐）</option>
+                <option value="manual">指定单个节点</option>
+                <option value="off">不接管全局代理</option>
+              </select>
+            </div>
+          </div>
+          <div class="mp-setting-row" id="globalProxyTargetField" hidden>
+            <div class="mp-setting-desc">
+              <b>指定全局节点</b>
+              <span class="mp-muted">当接管模式为「指定单个节点」时生效</span>
+            </div>
+            <div class="mp-setting-ctrl">
+              <select id="globalProxyTargetSelect" class="mp-compact-select"></select>
+            </div>
+          </div>
+          <div class="mp-setting-row" id="globalSyncSubRow">
+            <div class="mp-setting-desc">
+              <b>同步插件与更新代理</b>
+              <span class="mp-muted">同步写入 Magpie 的 pluginProxy 与 updateProxy（禁用/卸载插件前请先点还原）</span>
+            </div>
+            <div class="mp-setting-ctrl mp-actions">
+              <label class="mp-switch">
+                <input type="checkbox" id="syncPluginProxyToggle">
+                <i aria-hidden="true"></i>
+                <span>插件代理</span>
+              </label>
+              <label class="mp-switch">
+                <input type="checkbox" id="syncUpdateProxyToggle">
+                <i aria-hidden="true"></i>
+                <span>更新代理</span>
+              </label>
+            </div>
+          </div>
         </div>
       </div>
 
       <!-- 2. 业务连通性测试地址 & 自动故障转移 -->
-      <div class="mp-setting-group">
-        <div class="mp-section-head">
-          <div>
-            <h2>业务连通性测试地址</h2>
-            <p class="mp-muted">默认内置 ChatGPT、Claude、Antigravity，可自行启用或增删目标站地址</p>
-          </div>
+      <div class="mp-setting-block">
+        <div class="mp-block-head">
+          <span class="mp-sec-label">业务连通性测试地址</span>
           <div class="mp-actions">
             <label class="mp-switch" title="额度滞后且实测不可达时自动替换为健康节点">
               <input type="checkbox" id="autoFailoverToggle">
               <i aria-hidden="true"></i>
               <span>自动故障转移</span>
             </label>
-            <button type="button" class="mp-btn primary" id="btnProbesSave">保存测试配置</button>
+            <button type="button" class="mp-btn small outline" id="btnProbesSave">保存配置</button>
           </div>
         </div>
-        <div id="probeTargetsList" class="mp-probe-list"></div>
-        <div class="mp-row mp-mt-sm">
-          <label class="mp-field">
-            <span>名称</span>
-            <input type="text" id="newProbeName" placeholder="例如 OpenAI API">
-          </label>
-          <label class="mp-field mp-grow">
-            <span>测试 URL</span>
-            <input type="text" id="newProbeUrl" placeholder="https://api.openai.com/">
-          </label>
-          <button type="button" class="mp-btn ghost" id="btnAddProbe">+ 添加地址</button>
+        <div class="mp-card mp-setting-card">
+          <div id="probeTargetsList" class="mp-probe-list"></div>
+          <div class="mp-setting-row mp-probe-add">
+            <input type="text" id="newProbeName" placeholder="名称，如 OpenAI API" class="mp-probe-name-in">
+            <input type="text" id="newProbeUrl" placeholder="https://api.openai.com/" class="mp-grow">
+            <button type="button" class="mp-btn outline" id="btnAddProbe">+ 添加地址</button>
+          </div>
         </div>
       </div>
 
       <!-- 3. 出站网卡与节点整合 -->
-      <div class="mp-setting-group">
-        <div class="mp-section-head">
-          <div>
-            <h2>出站网卡与节点整合</h2>
-            <p class="mp-muted" id="networkEffectiveHint">绑定物理网卡直出流量，避免走入本机 TUN</p>
-          </div>
-          <button type="button" class="mp-btn primary" id="btnNetworkSave">保存并生效</button>
+      <div class="mp-setting-block">
+        <div class="mp-block-head">
+          <span class="mp-sec-label">网络与出站</span>
+          <button type="button" class="mp-btn small outline" id="btnNetworkSave">保存并生效</button>
         </div>
-        <div class="mp-row">
-          <label class="mp-field mp-grow">
-            <span>出站网卡（interface-name）</span>
-            <select id="interfaceSelect"></select>
-          </label>
-          <label class="mp-switch">
-            <input type="checkbox" id="mergeByIpToggle">
-            <i aria-hidden="true"></i>
-            <span>按真实出口 IP 自动整合多协议节点</span>
-          </label>
+        <div class="mp-card mp-setting-card">
+          <div class="mp-setting-row">
+            <div class="mp-setting-desc">
+              <b>出站网卡（interface-name）</b>
+              <span class="mp-muted" id="networkEffectiveHint">绑定物理网卡直出流量，避免走入本机 TUN</span>
+            </div>
+            <div class="mp-setting-ctrl">
+              <select id="interfaceSelect" class="mp-wide-select"></select>
+            </div>
+          </div>
+          <div class="mp-setting-row">
+            <div class="mp-setting-desc">
+              <b>同 IP 多协议整合</b>
+              <span class="mp-muted">按真实出口 IP 将同节点不同协议自动整合为 url-test 组</span>
+            </div>
+            <div class="mp-setting-ctrl">
+              <label class="mp-switch">
+                <input type="checkbox" id="mergeByIpToggle">
+                <i aria-hidden="true"></i>
+                <span>自动整合</span>
+              </label>
+            </div>
+          </div>
         </div>
       </div>
 
       <!-- 4. Mihomo 内核管理 -->
-      <div class="mp-setting-group">
-        <div class="mp-section-head">
-          <div>
-            <h2>Mihomo 内核管理</h2>
-            <p class="mp-muted" id="kernelSummary">检测中…</p>
+      <div class="mp-setting-block">
+        <div class="mp-block-head">
+          <span class="mp-sec-label">MIHOMO 内核</span>
+          <button type="button" class="mp-btn small outline" id="btnKernelDownload">⬇ 自动下载内核</button>
+        </div>
+        <div class="mp-card mp-setting-card">
+          <div class="mp-setting-row">
+            <div class="mp-setting-desc">
+              <b>内核状态</b>
+              <span class="mp-muted" id="kernelSummary">检测中…</span>
+            </div>
+            <code class="mp-kernel-path mp-mono" id="kernelPathBadge">—</code>
           </div>
-          <button type="button" class="mp-btn ghost" id="btnKernelDownload">⬇ 自动下载内核</button>
+          <div class="mp-setting-row mp-col-row">
+            <div class="mp-row mp-full">
+              <label class="mp-field mp-grow">
+                <span>手动指定内核路径（留空保存恢复自动探测）</span>
+                <input type="text" id="kernelPathInput" placeholder="例如 C:\ProgramData\clash-verge-service\cores\verge-mihomo.exe">
+              </label>
+              <button type="button" class="mp-btn outline" id="btnKernelSave">保存路径</button>
+            </div>
+            <div id="kernelCandidates" class="mp-candidates"></div>
+            <details class="mp-inline-details">
+              <summary>手动下载与放置说明</summary>
+              <div id="kernelManualBox" class="mp-hint-box"></div>
+            </details>
+          </div>
         </div>
-        <div class="mp-kv" id="kernelInfo"></div>
-        <div class="mp-row mp-mt-sm">
-          <label class="mp-field mp-grow">
-            <span>手动指定内核路径（留空保存恢复自动探测）</span>
-            <input type="text" id="kernelPathInput" placeholder="例如 D:\Program Files\Clash Verge\verge-mihomo.exe">
-          </label>
-          <button type="button" class="mp-btn primary" id="btnKernelSave">保存路径</button>
-        </div>
-        <div id="kernelCandidates" class="mp-candidates"></div>
-        <div id="kernelManualBox" class="mp-hint-box"></div>
       </div>
     </section>
   </main>
-  <script src="__FALLBACK__"></script>
 </body>
 </html>

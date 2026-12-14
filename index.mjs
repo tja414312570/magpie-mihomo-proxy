@@ -35,10 +35,12 @@ import {
   applyMagpieGlobalProxy,
   applyProviderBindings,
   listProvidersWithAccounts,
+  readGlobalProxySnapshot,
   readMagpieAccountHealth,
   readMagpieGlobalProxy,
   restoreAllBindings,
   restoreGlobalProxy,
+  syncProviderBindingsPort,
 } from './lib/magpie.mjs';
 import { loadTraffic, pollTraffic, resetTraffic, startTrafficStream, stopTrafficStream } from './lib/traffic.mjs';
 
@@ -71,8 +73,62 @@ function writeJson(file, data) {
   atomicWriteText(file, JSON.stringify(data, null, 2) + '\n');
 }
 
+function maskProxyCredentials(urlStr) {
+  if (typeof urlStr !== 'string' || !urlStr) return '';
+  try {
+    const u = new URL(urlStr);
+    if (u.password) u.password = '******';
+    return u.toString().replace(/\/$/, '');
+  } catch {
+    return urlStr;
+  }
+}
+
+function maskSubscriptionUrl(urlStr) {
+  if (typeof urlStr !== 'string' || !urlStr) return '';
+  try {
+    const u = new URL(urlStr);
+    const params = Array.from(u.searchParams.keys());
+    if (params.length > 0) {
+      return `${u.origin}${u.pathname}?***`;
+    }
+    const segs = u.pathname.split('/').filter(Boolean);
+    if (segs.length > 1) {
+      return `${u.origin}/${segs.slice(0, -1).join('/')}/***`;
+    }
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return '';
+  }
+}
+
+function sanitizeStateForPage(state) {
+  if (!state || typeof state !== 'object') return state;
+  const gp = state.magpieGlobalProxy || {};
+  return {
+    ...state,
+    magpieGlobalProxy: {
+      proxy: maskProxyCredentials(gp.proxy),
+      pluginProxy: maskProxyCredentials(gp.pluginProxy),
+      updateProxy: maskProxyCredentials(gp.updateProxy),
+    },
+    sources: (state.sources || []).map((s) => ({
+      ...s,
+      url: maskSubscriptionUrl(s.url),
+    })),
+    targets: (state.targets || []).map((t) => ({
+      ...t,
+      proxyUrl: maskProxyCredentials(t.proxyUrl),
+    })),
+    nodes: (state.nodes || []).map((n) => ({
+      ...n,
+      proxyUrl: maskProxyCredentials(n.proxyUrl),
+    })),
+  };
+}
+
 function writePageStateJs(state) {
-  atomicWriteText(PAGE_STATE_JS, `window.__MIHOMO_PROXY_STATE__ = ${JSON.stringify(state)};\n`);
+  atomicWriteText(PAGE_STATE_JS, `window.__MIHOMO_PROXY_STATE__ = ${JSON.stringify(sanitizeStateForPage(state))};\n`);
 }
 
 function writeLiveJs({ coreRunning, traffic, progress, partial, completedAt }) {
@@ -185,8 +241,15 @@ function syncGlobalProxyIfEnabled(store) {
   }
   const url = globalGatewayUrl(store);
   const cur = readMagpieGlobalProxy();
-  const wantPlugin = store.settings.syncPluginProxy ? url : (cur.pluginProxy.includes('u-global:') ? '' : undefined);
-  const wantUpdate = store.settings.syncUpdateProxy ? url : (cur.updateProxy.includes('u-global:') ? '' : undefined);
+  const snap = readGlobalProxySnapshot();
+  const prevPlugin = snap?.hadPluginProxy && snap.pluginProxy ? snap.pluginProxy : '';
+  const prevUpdate = snap?.hadUpdateProxy && snap.updateProxy ? snap.updateProxy : '';
+  const wantPlugin = store.settings.syncPluginProxy
+    ? url
+    : (cur.pluginProxy.includes('u-global:') ? prevPlugin : undefined);
+  const wantUpdate = store.settings.syncUpdateProxy
+    ? url
+    : (cur.updateProxy.includes('u-global:') ? prevUpdate : undefined);
   if (
     cur.proxy === url &&
     (wantPlugin === undefined || cur.pluginProxy === wantPlugin) &&
@@ -199,6 +262,16 @@ function syncGlobalProxyIfEnabled(store) {
     pluginProxy: wantPlugin,
     updateProxy: wantUpdate,
   });
+}
+
+async function ensureCoreAndSyncPort(store, kernel, opts = {}) {
+  const prevPort = store.gateway.port;
+  const st = await ensureCore(store, kernel, opts);
+  saveStore(store);
+  if (prevPort && store.gateway.port && prevPort !== store.gateway.port) {
+    syncProviderBindingsPort(prevPort, store.gateway.port);
+  }
+  return st;
 }
 
 async function probeTargetForProbes(store, target, probes, serviceChecks) {
@@ -236,8 +309,7 @@ async function healProviderAccounts(store, providerId, opts = {}) {
   }
 
   const kernel = detectKernel(store);
-  await ensureCore(store, kernel, { exitChecks, serviceChecks });
-  saveStore(store);
+  await ensureCoreAndSyncPort(store, kernel, { exitChecks, serviceChecks });
 
   const { providers } = listProvidersWithAccounts();
   const provider = providers.find((p) => p.id === providerId);
@@ -384,8 +456,7 @@ async function healProviderAccounts(store, providerId, opts = {}) {
 
   if (replaced.length > 0) {
     saveStore(store);
-    await ensureCore(store, kernel, { exitChecks, serviceChecks });
-    saveStore(store);
+    await ensureCoreAndSyncPort(store, kernel, { exitChecks, serviceChecks });
     applyProviderBindings(providerId, { perAccount: true, accountUrls: accountUrlsToApply });
     appendFailoverLog(logEntries);
   }
@@ -436,10 +507,11 @@ async function runBackgroundTestTask(initialStore, cmd) {
         reportProgress('delay', done, total, nName, `正在测速 ${done}/${total} · ${nName}`);
       },
     });
-    store.delays = { ...store.delays, ...ds };
-    saveStore(store);
+    const latestStore = loadStore();
+    latestStore.delays = { ...latestStore.delays, ...ds };
+    saveStore(latestStore);
 
-    const okNodes = store.nodes.filter((n) => typeof ds[n.id] === 'number');
+    const okNodes = latestStore.nodes.filter((n) => typeof ds[n.id] === 'number');
     let exitOkCount = 0;
 
     // Stage 2: Exit IP probe
@@ -454,7 +526,7 @@ async function runBackgroundTestTask(initialStore, cmd) {
           const n = okNodes[idx];
           const nName = String(n.name || n.id).split(' | ')[0];
           try {
-            const res = await checkExitIpViaGateway(store, proxyUrlForRawNode(store, n.id));
+            const res = await checkExitIpViaGateway(latestStore, proxyUrlForRawNode(latestStore, n.id));
             liveExits[n.id] = res;
             exitOkCount++;
           } catch { /* ignore individual node failure */ }
@@ -467,7 +539,7 @@ async function runBackgroundTestTask(initialStore, cmd) {
     }
 
     // Stage 3: Service reachability probe
-    const enabledProbes = (store.settings?.probeTargets || DEFAULT_PROBE_TARGETS).filter((p) => p.enabled !== false);
+    const enabledProbes = (latestStore.settings?.probeTargets || DEFAULT_PROBE_TARGETS).filter((p) => p.enabled !== false);
     if (cmd.checkServices !== false && okNodes.length > 0 && enabledProbes.length > 0) {
       const tasks = [];
       for (const n of okNodes) {
@@ -482,7 +554,7 @@ async function runBackgroundTestTask(initialStore, cmd) {
           if (idx >= tasks.length) return;
           const { node, probe } = tasks[idx];
           const nName = String(node.name || node.id).split(' | ')[0];
-          const res = await probeUrlViaGateway(store, proxyUrlForRawNode(store, node.id), probe.url, 5500);
+          const res = await probeUrlViaGateway(latestStore, proxyUrlForRawNode(latestStore, node.id), probe.url, 5500);
           if (!liveServices[node.id]) liveServices[node.id] = {};
           liveServices[node.id][probe.id] = res;
           doneSvc++;
@@ -499,13 +571,15 @@ async function runBackgroundTestTask(initialStore, cmd) {
       writeJson(SERVICE_CHECKS_JSON, liveServices);
     }
 
-    const targetsAfter = buildLogicalTargets(store, liveExits);
-    if (migrateBindingsToMergedTargets(store, targetsAfter)) {
-      saveStore(store);
+    const freshStore = loadStore();
+    freshStore.delays = { ...freshStore.delays, ...ds };
+    const targetsAfter = buildLogicalTargets(freshStore, liveExits);
+    migrateBindingsToMergedTargets(freshStore, targetsAfter);
+    saveStore(freshStore);
+    if (freshStore.nodes.length > 0) {
+      await ensureCoreAndSyncPort(freshStore, kernel, { exitChecks: liveExits, serviceChecks: liveServices });
+      syncGlobalProxyIfEnabled(freshStore);
     }
-    await ensureCore(store, kernel, { exitChecks: liveExits, serviceChecks: liveServices });
-    saveStore(store);
-    syncGlobalProxyIfEnabled(store);
 
     const groupCount = targetsAfter.filter((t) => t.isGroup).length;
     const msg =
@@ -517,7 +591,7 @@ async function runBackgroundTestTask(initialStore, cmd) {
     currentPartial = null;
     lastCompletedAt = Date.now();
 
-    const finalState = await collectState(store, { ok: true, message: msg, at: now() }, null);
+    const finalState = await collectState(freshStore, { ok: true, message: msg, at: now() }, null);
     writeJson(STATE_JSON, finalState);
     writePageStateJs(finalState);
     writeLiveJs({ coreRunning: true, traffic: finalState.traffic, progress: null, partial: null, completedAt: lastCompletedAt });
@@ -552,7 +626,14 @@ async function executeCommand(cmd, store) {
   }
 
   if (action === 'kernel_download') {
-    const res = await downloadKernel(store);
+    const res = await downloadKernel(store, {
+      beforeReplace: async (destPath) => {
+        const status = await coreStatus(store);
+        if (status.running && status.exe && status.exe.toLowerCase() === destPath.toLowerCase()) {
+          await stopCore(store);
+        }
+      },
+    });
     saveStore(store);
     return { ok: true, message: `已下载内核 ${res.version} 到 ${res.path}`, at: now() };
   }
@@ -571,8 +652,8 @@ async function executeCommand(cmd, store) {
 
     const status = await coreStatus(store);
     if (status.running && store.nodes.length > 0) {
-      await ensureCore(store, detectKernel(store), { exitChecks, serviceChecks });
-      saveStore(store);
+      await ensureCoreAndSyncPort(store, detectKernel(store), { exitChecks, serviceChecks });
+      syncGlobalProxyIfEnabled(store);
     }
     const eff = resolveOutboundInterface(store);
     return {
@@ -584,19 +665,21 @@ async function executeCommand(cmd, store) {
 
   if (action === 'global_proxy_save') {
     const gpMode = cmd.globalProxyMode === 'auto' || cmd.globalProxyMode === 'manual' ? cmd.globalProxyMode : 'off';
+    if (gpMode !== 'off' && store.nodes.length === 0) {
+      throw new Error('当前没有可用节点，请先导入订阅后再开启 Magpie 全局代理接管');
+    }
     store.settings = {
       ...store.settings,
       globalProxyMode: gpMode,
       globalProxyTargetId: gpMode === 'manual' ? String(cmd.globalProxyTargetId || '') : '',
-      syncPluginProxy: cmd.syncPluginProxy === true,
-      syncUpdateProxy: cmd.syncUpdateProxy === true,
+      syncPluginProxy: gpMode === 'off' ? false : cmd.syncPluginProxy === true,
+      syncUpdateProxy: gpMode === 'off' ? false : cmd.syncUpdateProxy === true,
     };
     saveStore(store);
 
-    if (gpMode !== 'off' && store.nodes.length > 0) {
+    if (gpMode !== 'off') {
       const kernel = detectKernel(store);
-      await ensureCore(store, kernel, { exitChecks, serviceChecks });
-      saveStore(store);
+      await ensureCoreAndSyncPort(store, kernel, { exitChecks, serviceChecks });
     }
     syncGlobalProxyIfEnabled(store);
 
@@ -660,8 +743,8 @@ async function executeCommand(cmd, store) {
     saveStore(store);
     const status = await coreStatus(store);
     if (status.running) {
-      await ensureCore(store, detectKernel(store), { exitChecks, serviceChecks });
-      saveStore(store);
+      await ensureCoreAndSyncPort(store, detectKernel(store), { exitChecks, serviceChecks });
+      syncGlobalProxyIfEnabled(store);
     }
     return {
       ok: true,
@@ -686,8 +769,8 @@ async function executeCommand(cmd, store) {
     saveStore(store);
     const status = await coreStatus(store);
     if (status.running) {
-      await ensureCore(store, detectKernel(store), { exitChecks, serviceChecks });
-      saveStore(store);
+      await ensureCoreAndSyncPort(store, detectKernel(store), { exitChecks, serviceChecks });
+      syncGlobalProxyIfEnabled(store);
     }
     return {
       ok: true,
@@ -713,8 +796,8 @@ async function executeCommand(cmd, store) {
       saveStore(store);
       const status = await coreStatus(store);
       if (status.running) {
-        await ensureCore(store, detectKernel(store), { exitChecks, serviceChecks });
-        saveStore(store);
+        await ensureCoreAndSyncPort(store, detectKernel(store), { exitChecks, serviceChecks });
+        syncGlobalProxyIfEnabled(store);
       }
       return {
         ok: true,
@@ -735,24 +818,31 @@ async function executeCommand(cmd, store) {
     const removed = removeSource(store, sourceId);
     saveStore(store);
     const status = await coreStatus(store);
-    if (status.running && store.nodes.length > 0) {
-      await ensureCore(store, detectKernel(store), { exitChecks, serviceChecks });
-      saveStore(store);
-    } else if (status.running && store.nodes.length === 0) {
-      await stopCore(store);
+    if (store.nodes.length === 0) {
+      if (status.running) await stopCore(store);
       restoreGlobalProxy();
+      store.settings = {
+        ...store.settings,
+        globalProxyMode: 'off',
+        globalProxyTargetId: '',
+        syncPluginProxy: false,
+        syncUpdateProxy: false,
+      };
+      saveStore(store);
+    } else if (status.running) {
+      await ensureCoreAndSyncPort(store, detectKernel(store), { exitChecks, serviceChecks });
+      syncGlobalProxyIfEnabled(store);
     }
     return { ok: true, message: `已删除「${src?.name || sourceId}」（移除 ${removed} 个节点）`, at: now() };
   }
 
   if (action === 'core_start' || action === 'core_restart') {
     const kernel = detectKernel(store);
-    const st = await ensureCore(store, kernel, {
+    const st = await ensureCoreAndSyncPort(store, kernel, {
       forceRestart: action === 'core_restart',
       exitChecks,
       serviceChecks,
     });
-    saveStore(store);
     syncGlobalProxyIfEnabled(store);
     return {
       ok: true,
@@ -775,8 +865,7 @@ async function executeCommand(cmd, store) {
     if (ids.length === 0) throw new Error('没有可测速的节点');
 
     const kernel = detectKernel(store);
-    await ensureCore(store, kernel, { exitChecks, serviceChecks });
-    saveStore(store);
+    await ensureCoreAndSyncPort(store, kernel, { exitChecks, serviceChecks });
 
     testTaskRunning = true;
     currentProgress = {
@@ -859,8 +948,7 @@ async function executeCommand(cmd, store) {
 
     if (usesGatewayNode) {
       const kernel = detectKernel(store);
-      await ensureCore(store, kernel, { exitChecks, serviceChecks });
-      saveStore(store);
+      await ensureCoreAndSyncPort(store, kernel, { exitChecks, serviceChecks });
       syncGlobalProxyIfEnabled(store);
     }
 
@@ -892,24 +980,30 @@ async function executeCommand(cmd, store) {
   if (action === 'restore_bindings') {
     const res = restoreAllBindings();
     store.bindings = {};
+    store.settings = {
+      ...store.settings,
+      globalProxyMode: 'off',
+      globalProxyTargetId: '',
+      syncPluginProxy: false,
+      syncUpdateProxy: false,
+    };
     saveStore(store);
     const status = await coreStatus(store);
     if (status.running && store.nodes.length > 0) {
-      await ensureCore(store, detectKernel(store), { exitChecks, serviceChecks });
-      saveStore(store);
+      await ensureCoreAndSyncPort(store, detectKernel(store), { exitChecks, serviceChecks });
     }
     return {
       ok: true,
       message: res.restored.length
-        ? `已还原 ${res.restored.join('、')} 的原始代理设置`
-        : '没有需要还原的记录',
+        ? `已还原 ${res.restored.join('、')} 的原始代理设置（并关闭全局代理同步）`
+        : '已关闭全局代理同步（无其他需要还原的记录）',
       at: now(),
     };
   }
 
   if (action === 'traffic_reset') {
     const empty = resetTraffic();
-    writeLiveJs({ coreRunning: (await coreStatus(store)).running, traffic: empty, progress: null });
+    writeLiveJs({ coreRunning: (await coreStatus(store)).running, traffic: empty, progress: currentProgress });
     return { ok: true, message: '已清零流量统计记录', at: now() };
   }
 
@@ -1208,8 +1302,7 @@ function startWatchdog() {
           if (kernel.found) {
             const exitChecks = readJson(EXIT_CHECKS_JSON, {});
             const serviceChecks = readJson(SERVICE_CHECKS_JSON, {});
-            await ensureCore(store, kernel, { exitChecks, serviceChecks });
-            saveStore(store);
+            await ensureCoreAndSyncPort(store, kernel, { exitChecks, serviceChecks });
             invalidateStreamContext();
             syncTrafficStream(store, true);
             syncGlobalProxyIfEnabled(store);
@@ -1228,25 +1321,7 @@ function startWatchdog() {
   if (typeof watchdogTimer.unref === 'function') watchdogTimer.unref();
 }
 
-let hostCloseHookRegistered = false;
-function registerHostCloseHook() {
-  if (hostCloseHookRegistered) return;
-  hostCloseHookRegistered = true;
-  let cleanedUp = false;
-  const onHostClose = () => {
-    if (cleanedUp) return;
-    cleanedUp = true;
-    try { stopTrafficStream(); } catch {}
-    try { restoreGlobalProxy(); } catch {}
-  };
-  if (process.stdin && typeof process.stdin.once === 'function') {
-    process.stdin.once('end', onHostClose);
-    process.stdin.once('close', onHostClose);
-  }
-}
-
 export const MihomoProxyPlugin = async (_input, options = {}) => {
-  registerHostCloseHook();
   try {
     await runHost(options || {});
   } catch { /* never break plugin init */ }

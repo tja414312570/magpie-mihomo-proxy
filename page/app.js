@@ -8,6 +8,23 @@
   var trafficSubpageOpen = false;
   var trafficFilter = '';
   var trafficRankBy = 'total';
+  var TRAFFIC_COLLAPSE_LIMIT = 5;
+  var HISTORY_PAGE_SIZE = 20;
+  var trafficLiveExpanded = false;
+  var trafficRankExpanded = false;
+  var trafficConnOnlyActive = false;
+  var trafficHistoryLimit = HISTORY_PAGE_SIZE;
+  var lastHistoryRenderKey = '';
+  var lastLiveRenderKey = '';
+  var lastRankRenderKey = '';
+  var lastRecentRenderKey = '';
+  var lastCoreRunningState = null;
+  var confirmTimers = {};
+  var assignFilter = '';
+  var nodesFilter = '';
+  var nodesStatusFilter = 'all';
+  var nodesExpanded = false;
+  var NODES_COLLAPSE_LIMIT = 15;
   var importDrawerOpen = false;
   var importMode = 'url';
   var currentProviderId = '';
@@ -21,6 +38,7 @@
   var livePollInFlight = false;
   var idleBackoffStep = 0;
   var IDLE_BACKOFF_MS = [1000, 2000, 3000, 5000];
+  var toastTimer = null;
 
   var $ = function (id) { return document.getElementById(id); };
 
@@ -65,6 +83,55 @@
     return s || String(name || '');
   }
 
+  function splitRegionPrefix(name) {
+    var cleaned = cleanNodeDisplayName(name);
+    var m = cleaned.match(/^([\uD83C][\uDDE6-\uDDFF])([\uD83C][\uDDE6-\uDDFF])\s*(.*)$/);
+    if (!m) return { region: '', text: cleaned };
+    var c1 = String.fromCharCode(m[1].charCodeAt(1) - 0xDDE6 + 65);
+    var c2 = String.fromCharCode(m[2].charCodeAt(1) - 0xDDE6 + 65);
+    var rest = (m[3] || '').trim();
+    return { region: c1 + c2, text: rest || cleaned };
+  }
+
+  function nodeDisplayHtml(name) {
+    var sp = splitRegionPrefix(name);
+    if (!sp.region) return esc(sp.text);
+    return '<span class="mp-region-badge">' + esc(sp.region) + '</span>' + esc(sp.text);
+  }
+
+  function formatPlainNodeName(name) {
+    var sp = splitRegionPrefix(name);
+    return (sp.region ? '[' + sp.region + '] ' : '') + sp.text;
+  }
+
+  function handleTwoStepConfirm(key, btn, defaultLabel, confirmLabel, onConfirm) {
+    if (!btn) return;
+    if (btn.classList.contains('confirming')) {
+      clearTimeout(confirmTimers[key]);
+      delete confirmTimers[key];
+      btn.classList.remove('confirming');
+      btn.textContent = defaultLabel;
+      onConfirm();
+      return;
+    }
+    btn.classList.add('confirming');
+    btn.textContent = confirmLabel;
+    clearTimeout(confirmTimers[key]);
+    confirmTimers[key] = setTimeout(function () {
+      btn.classList.remove('confirming');
+      btn.textContent = defaultLabel;
+      delete confirmTimers[key];
+    }, 3500);
+  }
+
+  function scrollToTopInstant() {
+    try {
+      window.scrollTo({ top: 0, behavior: 'instant' });
+    } catch (e) {
+      window.scrollTo(0, 0);
+    }
+  }
+
   function splitAccountLabel(label) {
     var raw = String(label || '');
     var idx = raw.indexOf(' · ');
@@ -75,6 +142,10 @@
   }
 
   function showToast(text, kind) {
+    if (toastTimer) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
     var bar = $('toastBar');
     if (!text) {
       bar.hidden = true;
@@ -85,6 +156,12 @@
     $('toastText').textContent = text;
     bar.className = 'mp-toast' + (kind === true ? ' ok' : kind === false ? ' bad' : '');
     bar.hidden = false;
+    if (kind === true) {
+      toastTimer = setTimeout(function () {
+        toastTimer = null;
+        bar.hidden = true;
+      }, 3500);
+    }
   }
 
   function loadState() {
@@ -205,6 +282,23 @@
         accountChoices: accMap,
         dirty: false,
       };
+    } else {
+      var d = drafts[provider.id];
+      if (!d.dirty) {
+        d.perAccount = provider.hasPerAccount || provider.id.toLowerCase().indexOf('codex') >= 0;
+        d.proxyChoice = provider.currentChoice || '__follow__';
+        var freshMap = {};
+        (provider.accounts || []).forEach(function (a) {
+          freshMap[a.key] = a.currentChoice || '__follow__';
+        });
+        d.accountChoices = freshMap;
+      } else {
+        (provider.accounts || []).forEach(function (a) {
+          if (!Object.prototype.hasOwnProperty.call(d.accountChoices, a.key)) {
+            d.accountChoices[a.key] = a.currentChoice || '__follow__';
+          }
+        });
+      }
     }
     return drafts[provider.id];
   }
@@ -218,6 +312,15 @@
     }
     var cls = delay < 200 ? 'fast' : (delay < 600 ? 'mid' : 'slow');
     return '<span class="mp-lat ' + cls + '"><i class="mp-lat-dot"></i>' + delay + ' ms</span>';
+  }
+
+  function choiceLatencyHtml(choice) {
+    if (!choice || choice === '__follow__' || choice === 'direct' || choice === '__external__') {
+      return '<span class="mp-muted">—</span>';
+    }
+    var t = getTarget(choice);
+    if (!t) return '<span class="mp-muted">—</span>';
+    return latencyHtml(t.bestDelay);
   }
 
   function exitIpForChoice(choice) {
@@ -285,7 +388,8 @@
     Object.keys(grouped).forEach(function (gName) {
       html.push('<optgroup label="' + esc(gName) + '">');
       grouped[gName].forEach(function (t) {
-        var shortName = cleanNodeDisplayName(t.name);
+        var shortName = formatPlainNodeName(t.name);
+        if (typeof t.bestDelay === 'number') shortName += ' · ' + t.bestDelay + 'ms';
         if (providerId && targetFailsProvider(t, providerId)) shortName += ' (异常)';
         if (t.retired) shortName += ' (旧)';
         html.push(
@@ -300,9 +404,12 @@
 
   function openSettings(open) {
     settingsOpen = !!open;
+    if (!settingsOpen) probeDraft = null;
     $('mainView').hidden = settingsOpen;
     $('panel-settings').hidden = !settingsOpen;
-    if (!settingsOpen) switchTab(activeTab);
+    scrollToTopInstant();
+    if (settingsOpen) renderSettingsTab();
+    else switchTab(activeTab);
   }
 
   function switchTab(tab) {
@@ -314,7 +421,9 @@
     }
     var segs = document.querySelectorAll('.mp-seg-btn');
     for (var i = 0; i < segs.length; i++) {
-      segs[i].classList.toggle('active', segs[i].getAttribute('data-tab') === tab);
+      var active = segs[i].getAttribute('data-tab') === tab;
+      segs[i].classList.toggle('active', active);
+      segs[i].setAttribute('aria-selected', active ? 'true' : 'false');
     }
     ['assign', 'traffic', 'nodes'].forEach(function (p) {
       var el = $('panel-' + p);
@@ -332,17 +441,20 @@
   function renderHeaderAndKpis() {
     var core = S.core || {};
     var eff = (S.network && S.network.effectiveInterface) || {};
-    var badge = $('coreBadge');
-    var toggleBtn = $('btnCoreToggle');
-    if (core.running) {
-      var nicShort = core.interfaceName || eff.name || '';
-      badge.innerHTML = '<i class="mp-dot"></i>' + esc(core.gatewayPort) + (nicShort ? ' · ' + esc(nicShort) : '');
-      badge.className = 'mp-chip on';
-      toggleBtn.textContent = '停止';
-    } else {
-      badge.innerHTML = '<i class="mp-dot"></i>未启动';
-      badge.className = 'mp-chip bad';
-      toggleBtn.textContent = '启动';
+    var isRunning = !!core.running;
+    if (lastCoreRunningState !== isRunning) {
+      lastCoreRunningState = isRunning;
+      var badge = $('coreBadge');
+      var toggleBtn = $('btnCoreToggle');
+      if (isRunning) {
+        badge.innerHTML = '<i class="mp-dot"></i>运行中';
+        badge.className = 'mp-status-text on';
+        toggleBtn.textContent = '停止核心';
+      } else {
+        badge.innerHTML = '<i class="mp-dot"></i>未启动';
+        badge.className = 'mp-status-text bad';
+        toggleBtn.textContent = '启动核心';
+      }
     }
 
     var k = S.kernel || {};
@@ -356,27 +468,30 @@
       ? (p.accounts || []).filter(function (a) { return a.currentChoice && a.currentChoice !== '__follow__'; }).length
       : (sum.activeBindings || 0);
 
-    $('kpiAssigned').textContent = assignedAcc + ' / ' + totalAcc;
-    $('kpiAssignedSub').textContent = p ? (p.name || p.id) : '—';
-
     var targets = S.targets || [];
     var uniqIps = sum.uniqueExitIps || new Set(targets.map(function (t) { return t.exitIp && t.exitIp.ip; }).filter(Boolean)).size;
-    $('kpiNodes').textContent = uniqIps > 0 ? (uniqIps + ' IP') : (targets.length + ' 组');
-    $('kpiNodesSub').textContent = targets.length + ' 组' + (typeof sum.fastestDelay === 'number' ? (' · 最快 ' + sum.fastestDelay + ' ms') : '');
-
     var tr = S.traffic || {};
     var totalBytes = (Number(tr.totalUpload) || 0) + (Number(tr.totalDownload) || 0);
     var hasSpeed = (Number(tr.upSpeed) || 0) > 0 || (Number(tr.downSpeed) || 0) > 0;
-    $('kpiTraffic').textContent = fmtBytes(totalBytes);
-    $('kpiTrafficSub').textContent = hasSpeed
-      ? ('↑ ' + fmtSpeed(tr.upSpeed) + ' · ↓ ' + fmtSpeed(tr.downSpeed))
-      : ('↑ ' + fmtBytes(tr.totalUpload) + ' · ↓ ' + fmtBytes(tr.totalDownload));
-
+    var nicName = (core.running && core.interfaceName) || eff.name || (eff.mode === 'none' ? '系统默认' : '自动');
     var gp = S.magpieGlobalProxy || {};
     var globalLinked = gp.proxy && gp.proxy.indexOf('u-global:') >= 0;
-    $('kpiNic').textContent = eff.name || (eff.mode === 'none' ? '系统默认' : '自动');
-    $('kpiNicSub').textContent = globalLinked ? '已同步 Magpie 全局' : '未同步 Magpie 全局';
-    $('liveIndicator').hidden = activeTab !== 'traffic' || !core.running;
+
+    var metaParts = [];
+    if (core.running) metaParts.push('127.0.0.1:' + (core.gatewayPort || 18280));
+    metaParts.push('出站 ' + nicName);
+    if (totalAcc > 0) metaParts.push((p ? (p.name || p.id) + ' ' : '') + assignedAcc + '/' + totalAcc + ' 账号');
+    metaParts.push((uniqIps > 0 ? uniqIps + ' 独立出口' : targets.length + ' 组') + (typeof sum.fastestDelay === 'number' ? (' · 最快 ' + sum.fastestDelay + ' ms') : ''));
+    if (totalBytes > 0 || hasSpeed) {
+      metaParts.push('流量 ' + fmtBytes(totalBytes) + (hasSpeed ? (' (↓ ' + fmtSpeed(tr.downSpeed) + ')') : ''));
+    }
+    if (globalLinked) metaParts.push('已同步 Magpie 全局');
+
+    var heroMeta = $('heroMeta');
+    if (heroMeta) heroMeta.textContent = metaParts.join(' · ');
+
+    var liveInd = $('liveIndicator');
+    if (liveInd) liveInd.hidden = activeTab !== 'traffic' || !core.running;
   }
 
   function renderAssignTab() {
@@ -399,6 +514,8 @@
     if (!provider || !draft) {
       $('assignTableWrap').innerHTML = '<div class="mp-empty">未检测到 Magpie 供应商。</div>';
       $('dirtyBadge').hidden = true;
+      $('btnDiscardDraft').hidden = true;
+      $('assignSearchBar').hidden = true;
       $('ipHealthBadge').hidden = true;
       $('accountIssueBar').hidden = true;
       $('failoverLogBox').hidden = true;
@@ -406,6 +523,7 @@
     }
 
     $('dirtyBadge').hidden = !draft.dirty;
+    $('btnDiscardDraft').hidden = !draft.dirty;
     $('perAccountToggle').checked = !!draft.perAccount;
     $('btnAutoSpread').hidden = !draft.perAccount;
 
@@ -422,8 +540,8 @@
 
     if (!draft.perAccount) {
       $('ipHealthBadge').hidden = true;
+      $('assignSearchBar').hidden = true;
       var pChoice = draft.proxyChoice || '__follow__';
-      var pt = getTarget(pChoice);
       $('assignTableWrap').innerHTML =
         '<table class="mp-table mp-fixed">' +
           '<colgroup><col style="width:32%"><col style="width:34%"><col style="width:12%"><col style="width:22%"></colgroup>' +
@@ -431,21 +549,13 @@
           '<tbody><tr>' +
             '<td><div class="mp-acc-name">' + esc(provider.name || provider.id) + '</div><div class="mp-acc-meta">统一出口</div></td>' +
             '<td><select class="mp-select-clean" id="providerProxySelect">' + cleanSelectOptionsHtml(pChoice, false, provider.id) + '</select></td>' +
-            '<td id="providerLatCell">' + latencyHtml(pt ? pt.bestDelay : null) + '</td>' +
+            '<td id="providerLatCell">' + choiceLatencyHtml(pChoice) + '</td>' +
             '<td id="providerIpCell">' + ipCellHtml(pChoice, null) + '</td>' +
           '</tr></tbody>' +
         '</table>';
-
-      $('providerProxySelect').addEventListener('change', function () {
-        draft.proxyChoice = this.value;
-        draft.dirty = true;
-        $('dirtyBadge').hidden = false;
-        var nextT = getTarget(this.value);
-        $('providerLatCell').innerHTML = latencyHtml(nextT ? nextT.bestDelay : null);
-        $('providerIpCell').innerHTML = ipCellHtml(this.value, null);
-      });
     } else if (accs.length === 0) {
       $('ipHealthBadge').hidden = true;
+      $('assignSearchBar').hidden = true;
       $('assignTableWrap').innerHTML = '<div class="mp-empty">该供应商暂无已登录账号或 API Key。</div>';
     } else {
       var dupCounts = {};
@@ -479,48 +589,65 @@
         healthEl.hidden = false;
       }
 
-      var rowsHtml = accs.map(function (a) {
-        var ch = draft.accountChoices[a.key] || '__follow__';
-        var t = getTarget(ch);
-        var split = splitAccountLabel(a.label);
-        var tagText = split.tag || (a.kind === 'key' ? 'Key' : (a.plan || ''));
-        var h = a.health || {};
-        var badPill = '';
-        if (h.probeFailed || h.quotaStale) {
-          var shortBad = h.probeFailed ? '不可达' : ('滞后' + h.staleMinutes + 'm');
-          badPill = '<span class="mp-tag bad" title="' + esc(h.issueText || '异常') + '">' + esc(shortBad) + '</span>';
-        }
-        return (
-          '<tr>' +
-            '<td>' +
-              '<div class="mp-acc-cell" title="' + esc(a.label + (h.issueText ? ' | ' + h.issueText : '')) + '">' +
-                '<span class="mp-acc-name">' + esc(split.main) + '</span>' +
-                (tagText ? '<span class="mp-tag">' + esc(tagText) + '</span>' : '') +
-                badPill +
-              '</div>' +
-            '</td>' +
-            '<td><select class="mp-select-clean" data-acc-key="' + esc(a.key) + '">' + cleanSelectOptionsHtml(ch, true, provider.id) + '</select></td>' +
-            '<td>' + latencyHtml(t ? t.bestDelay : null) + '</td>' +
-            '<td>' + ipCellHtml(ch, dupCounts) + '</td>' +
-          '</tr>'
-        );
-      }).join('');
+      var showAssignSearch = accs.length > 8;
+      $('assignSearchBar').hidden = !showAssignSearch;
+      var aq = showAssignSearch ? assignFilter.trim().toLowerCase() : '';
+      var filteredAccs = aq
+        ? accs.filter(function (a) {
+            var ch = draft.accountChoices[a.key] || '__follow__';
+            var t = getTarget(ch);
+            var ip = t && t.exitIp && t.exitIp.ip ? t.exitIp.ip : '';
+            var tName = t ? cleanNodeDisplayName(t.name) : '';
+            return (
+              String(a.label || '').toLowerCase().indexOf(aq) >= 0 ||
+              String(a.key || '').toLowerCase().indexOf(aq) >= 0 ||
+              tName.toLowerCase().indexOf(aq) >= 0 ||
+              ip.toLowerCase().indexOf(aq) >= 0
+            );
+          })
+        : accs;
 
-      $('assignTableWrap').innerHTML =
-        '<table class="mp-table mp-fixed">' +
-          '<colgroup><col style="width:32%"><col style="width:34%"><col style="width:12%"><col style="width:22%"></colgroup>' +
-          '<thead><tr><th>账号</th><th>代理</th><th>延迟</th><th>出口 IP</th></tr></thead>' +
-          '<tbody>' + rowsHtml + '</tbody>' +
-        '</table>';
+      if (showAssignSearch) {
+        $('assignFilterMeta').textContent = aq
+          ? ('显示 ' + filteredAccs.length + ' / ' + accs.length + ' 个账号')
+          : ('共 ' + accs.length + ' 个账号');
+      }
 
-      var selects = $('assignTableWrap').querySelectorAll('select[data-acc-key]');
-      for (var i = 0; i < selects.length; i++) {
-        selects[i].addEventListener('change', function () {
-          var key = this.getAttribute('data-acc-key');
-          draft.accountChoices[key] = this.value;
-          draft.dirty = true;
-          renderAssignTab();
-        });
+      if (filteredAccs.length === 0) {
+        $('assignTableWrap').innerHTML = '<div class="mp-empty">没有匹配的账号或节点。</div>';
+      } else {
+        var rowsHtml = filteredAccs.map(function (a) {
+          var ch = draft.accountChoices[a.key] || '__follow__';
+          var split = splitAccountLabel(a.label);
+          var tagText = split.tag || (a.kind === 'key' ? 'Key' : (a.plan || ''));
+          var h = a.health || {};
+          var badPill = '';
+          if (h.probeFailed || h.quotaStale) {
+            var shortBad = h.probeFailed ? '不可达' : ('滞后' + h.staleMinutes + 'm');
+            badPill = '<span class="mp-tag bad" title="' + esc(h.issueText || '异常') + '">' + esc(shortBad) + '</span>';
+          }
+          return (
+            '<tr>' +
+              '<td>' +
+                '<div class="mp-acc-cell" title="' + esc(a.label + (h.issueText ? ' | ' + h.issueText : '')) + '">' +
+                  '<span class="mp-acc-name">' + esc(split.main) + '</span>' +
+                  (tagText ? '<span class="mp-tag">' + esc(tagText) + '</span>' : '') +
+                  badPill +
+                '</div>' +
+              '</td>' +
+              '<td><select class="mp-select-clean" data-acc-key="' + esc(a.key) + '">' + cleanSelectOptionsHtml(ch, true, provider.id) + '</select></td>' +
+              '<td>' + choiceLatencyHtml(ch) + '</td>' +
+              '<td>' + ipCellHtml(ch, dupCounts) + '</td>' +
+            '</tr>'
+          );
+        }).join('');
+
+        $('assignTableWrap').innerHTML =
+          '<table class="mp-table mp-fixed">' +
+            '<colgroup><col style="width:32%"><col style="width:34%"><col style="width:12%"><col style="width:22%"></colgroup>' +
+            '<thead><tr><th>账号</th><th>代理</th><th>延迟</th><th>出口 IP</th></tr></thead>' +
+            '<tbody>' + rowsHtml + '</tbody>' +
+          '</table>';
       }
     }
 
@@ -532,7 +659,7 @@
         var acc = splitAccountLabel(l.accountKey).main;
         return (
           '<div class="mp-log-item">' +
-            '<span><b>' + esc(acc) + '</b>：' + esc(cleanNodeDisplayName(l.fromName)) + ' → ' + esc(cleanNodeDisplayName(l.toName)) + '</span>' +
+            '<span><b>' + esc(acc) + '</b>：' + nodeDisplayHtml(l.fromName) + ' → ' + nodeDisplayHtml(l.toName) + '</span>' +
             '<span class="mp-muted">' + esc(l.reason) + ' · ' + esc(fmtTime(l.at)) + '</span>' +
           '</div>'
         );
@@ -559,7 +686,7 @@
       var split = splitAccountLabel(c.account || '—');
       var accHtml = '<div class="mp-acc-cell" title="' + esc(c.account || '') + '"><span class="mp-acc-name">' + esc(split.main) + '</span></div>';
       var protoCell = detailed
-        ? (esc(cleanNodeDisplayName(c.target || '—')) + ' <span class="mp-proto-pill muted">' + esc(proto) + '</span>')
+        ? (nodeDisplayHtml(c.target || '—') + ' <span class="mp-proto-pill muted">' + esc(proto) + '</span>')
         : ('<span class="mp-proto-pill muted">' + esc(proto) + '</span>');
       return (
         '<tr>' +
@@ -586,25 +713,27 @@
     if (!r) return 0;
     if (key === 'download') return Number(r.download) || 0;
     if (key === 'upload') return Number(r.upload) || 0;
-    if (key === 'downSpeed') return Number(r.downSpeed) || 0;
-    if (key === 'upSpeed') return Number(r.upSpeed) || 0;
     return (Number(r.upload) || 0) + (Number(r.download) || 0);
   }
 
   function accountCardItemHtml(idx, r, opts) {
     var split = splitAccountLabel(r.accountLabel || r.accountKey);
-    var nodeName = cleanNodeDisplayName(r.targetName || r.targetId || '—');
-    var metaParts = [nodeName];
+    var spNode = splitRegionPrefix(r.targetName || r.targetId || '—');
+    var metaParts = [spNode.text];
     if (r.lastProtocol) metaParts.push(r.lastProtocol);
     if (opts.showActive && (r.activeConns || 0) > 0) metaParts.push((r.activeConns || 0) + ' 活跃');
+    var barHtml = opts.showBar === false
+      ? ''
+      : '<div class="mp-bar-track"><div class="mp-bar-fill" style="width:' + opts.pct + '%"></div></div>';
+    var nodePrefix = spNode.region ? ('<span class="mp-region-badge">' + esc(spNode.region) + '</span>') : '';
     return (
-      '<div class="mp-rank-item">' +
+      '<div class="mp-rank-item" data-acc-filter="' + esc(split.main) + '" title="点击查看该账号的连接记录">' +
         '<div class="mp-rank-row">' +
           '<div class="mp-rank-left">' +
             '<span class="mp-rank-num' + (opts.highlight ? ' top' : '') + '">' + (idx + 1) + '</span>' +
             '<div class="mp-rank-info">' +
               '<span class="mp-rank-name" title="' + esc(r.accountLabel || r.accountKey) + '">' + esc(split.main) + '</span>' +
-              '<span class="mp-rank-node">' + esc(metaParts.join(' · ')) + '</span>' +
+              '<span class="mp-rank-node">' + nodePrefix + esc(metaParts.join(' · ')) + '</span>' +
             '</div>' +
           '</div>' +
           '<div class="mp-rank-val">' +
@@ -612,9 +741,17 @@
             '<span class="mp-rank-sub">' + esc(opts.subText) + '</span>' +
           '</div>' +
         '</div>' +
-        '<div class="mp-bar-track"><div class="mp-bar-fill" style="width:' + opts.pct + '%"></div></div>' +
+        barHtml +
       '</div>'
     );
+  }
+
+  function toggleMoreBtnHtml(kind, expanded, total) {
+    if (total <= TRAFFIC_COLLAPSE_LIMIT) return '';
+    var label = expanded
+      ? '收起 ▴'
+      : ('展开其余 ' + (total - TRAFFIC_COLLAPSE_LIMIT) + ' 个账号 ▾');
+    return '<button type="button" class="mp-card-more" data-toggle-more="' + kind + '">' + label + '</button>';
   }
 
   function renderTrafficTab() {
@@ -630,10 +767,26 @@
       ' · 活跃 ' + activeTotal +
       (tr.updatedAt ? ' · ' + fmtTime(tr.updatedAt) : '');
 
+    var liveHint = $('liveColHint');
+    if (liveHint) {
+      if (hasLiveSpeed) {
+        liveHint.textContent = '↑ ' + fmtSpeed(tr.upSpeed) + ' · ↓ ' + fmtSpeed(tr.downSpeed);
+      } else if (activeTotal > 0) {
+        liveHint.textContent = activeTotal + ' 个活跃连接';
+      } else {
+        liveHint.textContent = '当前空闲';
+      }
+    }
+
     if (accRows.length === 0) {
-      var emptyMsg = '<div class="mp-empty">暂无账号流量记录。分配节点并「应用」后，发送请求即自动统计。</div>';
-      $('trafficLiveWrap').innerHTML = emptyMsg;
-      $('trafficRankWrap').innerHTML = '<div class="mp-empty">暂无排行数据。</div>';
+      if (lastLiveRenderKey !== 'empty') {
+        lastLiveRenderKey = 'empty';
+        $('trafficLiveWrap').innerHTML = '<div class="mp-empty">暂无账号流量记录。分配节点并「应用」后，发送请求即自动统计。</div>';
+      }
+      if (lastRankRenderKey !== 'empty') {
+        lastRankRenderKey = 'empty';
+        $('trafficRankWrap').innerHTML = '<div class="mp-empty">暂无排行数据。</div>';
+      }
     } else {
       var liveRows = accRows.slice().sort(function (a, b) {
         var sa = (Number(a.upSpeed) || 0) + (Number(a.downSpeed) || 0);
@@ -645,28 +798,41 @@
         return ((Number(b.upload) || 0) + (Number(b.download) || 0)) - ((Number(a.upload) || 0) + (Number(a.download) || 0));
       });
       var maxLive = liveRows.length ? ((Number(liveRows[0].upSpeed) || 0) + (Number(liveRows[0].downSpeed) || 0)) : 0;
+      var shownLiveRows = trafficLiveExpanded ? liveRows : liveRows.slice(0, TRAFFIC_COLLAPSE_LIMIT);
+      var liveRenderKey = [
+        trafficLiveExpanded ? '1' : '0',
+        liveRows.length,
+        shownLiveRows.map(function (r) {
+          return [r.accountKey, r.targetName, r.lastProtocol, r.upSpeed || 0, r.downSpeed || 0, r.activeConns || 0, r.upload || 0, r.download || 0].join(':');
+        }).join(','),
+      ].join('|');
 
-      var liveHtml = liveRows.map(function (r, idx) {
-        var up = Number(r.upSpeed) || 0;
-        var down = Number(r.downSpeed) || 0;
-        var totalSpeed = up + down;
-        var pct = maxLive > 0 && totalSpeed > 0 ? Math.max(3, Math.round((totalSpeed / maxLive) * 100)) : 0;
-        var mainText = totalSpeed > 0 ? fmtSpeed(totalSpeed) : ((r.activeConns || 0) > 0 ? '空闲' : '—');
-        var subText = totalSpeed > 0
-          ? ('↑' + fmtSpeed(up) + ' · ↓' + fmtSpeed(down))
-          : ('总计 ' + fmtBytes((Number(r.upload) || 0) + (Number(r.download) || 0)));
-        return accountCardItemHtml(idx, r, {
-          highlight: idx < 3 && totalSpeed > 0,
-          showActive: true,
-          mainClass: totalSpeed > 0 ? 'mp-speed-live' : 'mp-muted',
-          mainText: mainText,
-          subText: subText,
-          pct: pct,
-        });
-      }).join('');
-      $('trafficLiveWrap').innerHTML = '<div class="mp-rank-list">' + liveHtml + '</div>';
+      if (liveRenderKey !== lastLiveRenderKey) {
+        lastLiveRenderKey = liveRenderKey;
+        var liveHtml = shownLiveRows.map(function (r, idx) {
+          var up = Number(r.upSpeed) || 0;
+          var down = Number(r.downSpeed) || 0;
+          var totalSpeed = up + down;
+          var pct = maxLive > 0 && totalSpeed > 0 ? Math.max(3, Math.round((totalSpeed / maxLive) * 100)) : 0;
+          var mainText = totalSpeed > 0 ? fmtSpeed(totalSpeed) : ((r.activeConns || 0) > 0 ? '空闲' : '—');
+          var subText = totalSpeed > 0
+            ? ('↑' + fmtSpeed(up) + ' · ↓' + fmtSpeed(down))
+            : ('总计 ' + fmtBytes((Number(r.upload) || 0) + (Number(r.download) || 0)));
+          return accountCardItemHtml(idx, r, {
+            highlight: idx < 3 && totalSpeed > 0,
+            showActive: true,
+            showBar: totalSpeed > 0,
+            mainClass: totalSpeed > 0 ? 'mp-speed-live' : 'mp-muted',
+            mainText: mainText,
+            subText: subText,
+            pct: pct,
+          });
+        }).join('');
+        $('trafficLiveWrap').innerHTML =
+          '<div class="mp-rank-list">' + liveHtml + '</div>' +
+          toggleMoreBtnHtml('live', trafficLiveExpanded, liveRows.length);
+      }
 
-      var isSpeedRank = trafficRankBy === 'upSpeed' || trafficRankBy === 'downSpeed';
       var rankRows = accRows.slice().sort(function (a, b) {
         var va = rankMetricValue(a, trafficRankBy);
         var vb = rankMetricValue(b, trafficRankBy);
@@ -674,55 +840,95 @@
         return ((Number(b.upload) || 0) + (Number(b.download) || 0)) - ((Number(a.upload) || 0) + (Number(a.download) || 0));
       });
       var maxVal = rankRows.length ? rankMetricValue(rankRows[0], trafficRankBy) : 0;
+      var shownRankRows = trafficRankExpanded ? rankRows : rankRows.slice(0, TRAFFIC_COLLAPSE_LIMIT);
+      var rankRenderKey = [
+        trafficRankBy,
+        trafficRankExpanded ? '1' : '0',
+        rankRows.length,
+        shownRankRows.map(function (r) {
+          return [r.accountKey, r.targetName, r.lastProtocol, r.upload || 0, r.download || 0].join(':');
+        }).join(','),
+      ].join('|');
 
-      var rankHtml = rankRows.map(function (r, idx) {
-        var val = rankMetricValue(r, trafficRankBy);
-        var pct = maxVal > 0 && val > 0 ? Math.max(3, Math.round((val / maxVal) * 100)) : 0;
-        var mainText = isSpeedRank ? fmtSpeed(val) : fmtBytes(val);
-        var subText = isSpeedRank
-          ? ('总计 ' + fmtBytes((Number(r.upload) || 0) + (Number(r.download) || 0)))
-          : ('↑' + fmtBytes(r.upload) + ' · ↓' + fmtBytes(r.download));
-        return accountCardItemHtml(idx, r, {
-          highlight: idx < 3,
-          showActive: false,
-          mainClass: isSpeedRank && val > 0 ? 'mp-speed-live' : '',
-          mainText: mainText,
-          subText: subText,
-          pct: pct,
-        });
-      }).join('');
-      $('trafficRankWrap').innerHTML = '<div class="mp-rank-list">' + rankHtml + '</div>';
+      if (rankRenderKey !== lastRankRenderKey) {
+        lastRankRenderKey = rankRenderKey;
+        var rankHtml = shownRankRows.map(function (r, idx) {
+          var val = rankMetricValue(r, trafficRankBy);
+          var pct = maxVal > 0 && val > 0 ? Math.max(3, Math.round((val / maxVal) * 100)) : 0;
+          var mainText = fmtBytes(val);
+          var subText = '↑' + fmtBytes(r.upload) + ' · ↓' + fmtBytes(r.download);
+          return accountCardItemHtml(idx, r, {
+            highlight: idx < 3 && val > 0,
+            showActive: false,
+            mainClass: '',
+            mainText: mainText,
+            subText: subText,
+            pct: pct,
+          });
+        }).join('');
+        $('trafficRankWrap').innerHTML =
+          '<div class="mp-rank-list">' + rankHtml + '</div>' +
+          toggleMoreBtnHtml('rank', trafficRankExpanded, rankRows.length);
+      }
     }
 
     var history = tr.connectionHistory || tr.recentConnections || [];
     var showMoreBtn = $('btnShowAllConns');
     if (history.length > 5) {
       showMoreBtn.hidden = false;
-      showMoreBtn.textContent = '查看全部记录 (' + history.length + ') →';
+      showMoreBtn.textContent = '查看全部 (' + history.length + ') ›';
     } else {
       showMoreBtn.hidden = true;
     }
 
     var top5 = history.slice(0, 5);
-    $('trafficRecentWrap').innerHTML = top5.length
-      ? renderConnectionsTable(top5, false)
-      : '<div class="mp-empty">暂无最近连接记录。</div>';
+    var recentRenderKey = top5.length
+      ? top5.map(function (c) {
+          return [c.fullId || c.id, c.active ? 1 : 0, c.upload || 0, c.download || 0, c.upSpeed || 0, c.downSpeed || 0].join(':');
+        }).join(',')
+      : 'empty';
+    if (recentRenderKey !== lastRecentRenderKey) {
+      lastRecentRenderKey = recentRenderKey;
+      $('trafficRecentWrap').innerHTML = top5.length
+        ? renderConnectionsTable(top5, true)
+        : '<div class="mp-empty">暂无最近连接记录。</div>';
+    }
 
     if (trafficSubpageOpen) {
       var q = trafficFilter.trim().toLowerCase();
-      var filtered = q
-        ? history.filter(function (c) {
-            return (
-              String(c.account || '').toLowerCase().indexOf(q) >= 0 ||
-              String(c.host || '').toLowerCase().indexOf(q) >= 0 ||
-              String(c.target || '').toLowerCase().indexOf(q) >= 0 ||
-              String(c.chain || '').toLowerCase().indexOf(q) >= 0
-            );
-          })
-        : history;
-      $('trafficHistoryWrap').innerHTML = filtered.length
-        ? renderConnectionsTable(filtered, true)
-        : '<div class="mp-empty">没有匹配的连接记录。</div>';
+      var filtered = history.filter(function (c) {
+        if (trafficConnOnlyActive && !c.active) return false;
+        if (!q) return true;
+        return (
+          String(c.account || '').toLowerCase().indexOf(q) >= 0 ||
+          String(c.host || '').toLowerCase().indexOf(q) >= 0 ||
+          String(c.target || '').toLowerCase().indexOf(q) >= 0 ||
+          String(c.chain || '').toLowerCase().indexOf(q) >= 0
+        );
+      });
+      var shownHistory = filtered.slice(0, trafficHistoryLimit);
+      var renderKey = [
+        q,
+        trafficConnOnlyActive ? '1' : '0',
+        trafficHistoryLimit,
+        filtered.length,
+        shownHistory.map(function (c) {
+          return (c.fullId || c.id) + ':' + (c.active ? 1 : 0) + ':' + (c.upload || 0) + ':' + (c.download || 0);
+        }).join(','),
+      ].join('|');
+
+      if (renderKey !== lastHistoryRenderKey) {
+        lastHistoryRenderKey = renderKey;
+        if (filtered.length === 0) {
+          $('trafficHistoryWrap').innerHTML = '<div class="mp-empty">没有匹配的连接记录。</div>';
+        } else {
+          var moreCount = filtered.length - shownHistory.length;
+          var moreBtnHtml = moreCount > 0
+            ? '<button type="button" class="mp-card-more" data-history-more="1">显示更多（剩余 ' + moreCount + ' 条）▾</button>'
+            : '';
+          $('trafficHistoryWrap').innerHTML = renderConnectionsTable(shownHistory, true) + moreBtnHtml;
+        }
+      }
     }
   }
 
@@ -743,6 +949,16 @@
     return pills.length ? '<span class="mp-svc-badges">' + pills.join('') + '</span>' : '';
   }
 
+  function targetHasBadService(t) {
+    var st = t && t.serviceStatus;
+    if (!st) return false;
+    var keys = Object.keys(st);
+    for (var i = 0; i < keys.length; i++) {
+      if (st[keys[i]] && st[keys[i]].ok === false) return true;
+    }
+    return false;
+  }
+
   function renderNodesTab() {
     $('importDrawer').hidden = !importDrawerOpen;
     $('importUrlPane').hidden = importMode !== 'url';
@@ -761,48 +977,63 @@
         if (src.userinfo) meta.push(src.userinfo);
         if (src.error) meta.push('错误: ' + src.error);
         var refreshBtn = src.kind === 'url'
-          ? '<button type="button" class="mp-btn small ghost" data-src-refresh="' + esc(src.id) + '">↻ 更新</button>'
+          ? '<button type="button" class="mp-btn small outline" data-src-refresh="' + esc(src.id) + '">↻ 更新</button>'
           : '';
         return (
           '<div class="mp-source-row">' +
             '<div><b>' + esc(src.name) + '</b> <span class="mp-source-sub">· ' + esc(meta.join(' · ')) + '</span></div>' +
             '<div class="mp-actions">' +
               refreshBtn +
-              '<button type="button" class="mp-btn small ghost danger" data-src-del="' + esc(src.id) + '">删除</button>' +
+              '<button type="button" class="mp-btn small text danger" data-src-del="' + esc(src.id) + '">删除</button>' +
             '</div>' +
           '</div>'
         );
       }).join('');
-
-      var rBtns = $('sourcesList').querySelectorAll('[data-src-refresh]');
-      for (var i = 0; i < rBtns.length; i++) {
-        rBtns[i].addEventListener('click', function () {
-          sendCmd({ action: 'source_refresh', sourceId: this.getAttribute('data-src-refresh') }, { busyText: '正在更新订阅…', waitMs: 30000 });
-        });
-      }
-      var dBtns = $('sourcesList').querySelectorAll('[data-src-del]');
-      for (var j = 0; j < dBtns.length; j++) {
-        dBtns[j].addEventListener('click', function () {
-          sendCmd({ action: 'source_delete', sourceId: this.getAttribute('data-src-del') }, { busyText: '正在删除订阅…' });
-        });
-      }
     }
 
     if (targets.length === 0) {
+      $('nodesCountMeta').textContent = '';
       $('nodesTableWrap').innerHTML = '<div class="mp-empty">还没有节点，请点击上方「+ 导入订阅」添加 Clash 订阅或分享链接。</div>';
       return;
     }
 
+    var nq = nodesFilter.trim().toLowerCase();
+    var filteredTargets = sortedTargets(targets).filter(function (t) {
+      var hasBad = t.bestDelay === null || targetHasBadService(t);
+      if (nodesStatusFilter === 'bad' && !hasBad) return false;
+      if (nodesStatusFilter === 'ok' && (hasBad || typeof t.bestDelay !== 'number')) return false;
+      if (!nq) return true;
+      var hay = [
+        t.name,
+        t.type,
+        t.exitIp && t.exitIp.ip,
+        t.exitIp && t.exitIp.country,
+        (t.members || []).map(function (m) { return m.name + ' ' + m.type; }).join(' '),
+      ].filter(Boolean).join(' ').toLowerCase();
+      return hay.indexOf(nq) >= 0;
+    });
+
+    $('nodesCountMeta').textContent = filteredTargets.length !== targets.length
+      ? ('匹配 ' + filteredTargets.length + ' / ' + targets.length + ' 组')
+      : ('共 ' + targets.length + ' 组');
+
+    if (filteredTargets.length === 0) {
+      $('nodesTableWrap').innerHTML = '<div class="mp-empty">没有匹配的节点。</div>';
+      return;
+    }
+
+    var shouldSlice = !nq && filteredTargets.length > NODES_COLLAPSE_LIMIT && !nodesExpanded;
+    var shownTargets = shouldSlice ? filteredTargets.slice(0, NODES_COLLAPSE_LIMIT) : filteredTargets;
+
     var rows = [];
-    sortedTargets(targets).forEach(function (t) {
+    shownTargets.forEach(function (t) {
       var isExp = !!expandedGroups[t.id];
-      var shortName = cleanNodeDisplayName(t.name);
       var nameCell = t.isGroup
         ? '<button type="button" class="mp-group-toggle" data-toggle-grp="' + esc(t.id) + '" title="' + esc(t.name) + '">' +
             '<span>' + (isExp ? '▾' : '▸') + '</span>' +
-            '<span>' + esc(shortName) + '</span>' +
+            '<span>' + nodeDisplayHtml(t.name) + '</span>' +
           '</button>'
-        : '<span class="mp-acc-name" title="' + esc(t.name) + '">' + esc(shortName) + '</span>';
+        : '<span class="mp-acc-name" title="' + esc(t.name) + '">' + nodeDisplayHtml(t.name) + '</span>';
       var protoCell = (t.isGroup
         ? '<span class="mp-proto-pill">' + t.members.length + ' 协议整合</span>' +
           (t.bestMember ? ' <span class="mp-acc-meta">最优 ' + esc(t.bestMember.type) + '</span>' : '')
@@ -818,26 +1049,24 @@
       if (t.isGroup && isExp) {
         var chips = t.members.map(function (m) {
           var d = typeof m.delay === 'number' ? (m.delay + ' ms') : (m.delay === null ? '不通' : '未测');
-          return '<span class="mp-member-chip">' + esc(cleanNodeDisplayName(m.name)) + ' · ' + esc(m.type) + ' · ' + esc(d) + '</span>';
+          return '<span class="mp-member-chip">' + nodeDisplayHtml(m.name) + ' · ' + esc(m.type) + ' · ' + esc(d) + '</span>';
         }).join('');
         rows.push('<tr class="mp-member-row"><td colspan="4"><div class="mp-member-chips">' + chips + '</div></td></tr>');
       }
     });
 
+    var nodesMoreBtn = (!nq && filteredTargets.length > NODES_COLLAPSE_LIMIT)
+      ? ('<button type="button" class="mp-card-more" data-nodes-more="1">' +
+          (nodesExpanded ? '收起 ▴' : ('展开其余 ' + (filteredTargets.length - NODES_COLLAPSE_LIMIT) + ' 个节点 ▾')) +
+        '</button>')
+      : '';
+
     $('nodesTableWrap').innerHTML =
       '<table class="mp-table">' +
         '<thead><tr><th>节点</th><th>协议与连通性</th><th>延迟</th><th>出口 IP</th></tr></thead>' +
         '<tbody>' + rows.join('') + '</tbody>' +
-      '</table>';
-
-    var tBtns = $('nodesTableWrap').querySelectorAll('[data-toggle-grp]');
-    for (var k = 0; k < tBtns.length; k++) {
-      tBtns[k].addEventListener('click', function () {
-        var gid = this.getAttribute('data-toggle-grp');
-        expandedGroups[gid] = !expandedGroups[gid];
-        renderNodesTab();
-      });
-    }
+      '</table>' +
+      nodesMoreBtn;
   }
 
   function renderProbeList() {
@@ -849,6 +1078,7 @@
     }
     $('autoFailoverToggle').checked = settings.autoFailover !== false;
 
+    var singleProbe = probeDraft.length <= 1;
     $('probeTargetsList').innerHTML = probeDraft.map(function (pt, idx) {
       return (
         '<div class="mp-probe-row">' +
@@ -859,25 +1089,26 @@
               '<div class="mp-probe-url mp-mono">' + esc(pt.url) + '</div>' +
             '</div>' +
           '</div>' +
-          '<button type="button" class="mp-btn small ghost danger" data-probe-del="' + idx + '">删除</button>' +
+          '<button type="button" class="mp-btn small text danger" data-probe-del="' + idx + '"' +
+          (singleProbe ? ' disabled title="至少保留一个测试地址"' : '') + '>删除</button>' +
         '</div>'
       );
     }).join('');
+  }
 
-    var cbs = $('probeTargetsList').querySelectorAll('[data-probe-idx]');
-    for (var i = 0; i < cbs.length; i++) {
-      cbs[i].addEventListener('change', function () {
-        var idx = Number(this.getAttribute('data-probe-idx'));
-        if (probeDraft[idx]) probeDraft[idx].enabled = this.checked;
-      });
+  function syncGlobalProxyControls() {
+    var mode = $('globalProxyModeSelect').value;
+    var isOff = mode === 'off';
+    $('globalProxyTargetField').hidden = mode !== 'manual';
+    var pToggle = $('syncPluginProxyToggle');
+    var uToggle = $('syncUpdateProxyToggle');
+    if (pToggle) {
+      pToggle.disabled = isOff;
+      if (pToggle.parentElement) pToggle.parentElement.classList.toggle('is-disabled', isOff);
     }
-    var dels = $('probeTargetsList').querySelectorAll('[data-probe-del]');
-    for (var j = 0; j < dels.length; j++) {
-      dels[j].addEventListener('click', function () {
-        var idx = Number(this.getAttribute('data-probe-del'));
-        probeDraft.splice(idx, 1);
-        renderProbeList();
-      });
+    if (uToggle) {
+      uToggle.disabled = isOff;
+      if (uToggle.parentElement) uToggle.parentElement.classList.toggle('is-disabled', isOff);
     }
   }
 
@@ -886,10 +1117,10 @@
     var gp = S.magpieGlobalProxy || {};
     var gpMode = settings.globalProxyMode || 'off';
     $('globalProxyModeSelect').value = gpMode;
-    $('globalProxyTargetField').hidden = gpMode !== 'manual';
     $('globalProxyTargetSelect').innerHTML = cleanSelectOptionsHtml(settings.globalProxyTargetId || '', false, '', true);
     $('syncPluginProxyToggle').checked = settings.syncPluginProxy === true;
     $('syncUpdateProxyToggle').checked = settings.syncUpdateProxy === true;
+    syncGlobalProxyControls();
     $('globalProxyHint').textContent = gp.proxy
       ? ('当前 Magpie 设置代理：' + gp.proxy)
       : '当前 Magpie 设置里的全局代理为空，点击「保存并同步」即可接管';
@@ -902,7 +1133,7 @@
 
     $('mergeByIpToggle').checked = settings.mergeByIp !== false;
     $('networkEffectiveHint').textContent =
-      '当前生效：' + (eff.label || '自动') + (eff.name ? '（直出该网卡，不走本机 TUN）' : '');
+      '当前生效：' + (eff.label || '自动') + (eff.name ? ' · 直出不走本机 TUN' : '');
 
     var curVal = settings.interfaceMode === 'none'
       ? '__none__'
@@ -929,10 +1160,11 @@
       ? '已就绪 · ' + k.version + ' (' + ({ custom: '手动指定', env: '环境变量', managed: '插件目录', detected: '自动探测' }[k.source] || k.source) + ')'
       : '未找到可用内核';
 
-    $('kernelInfo').innerHTML = [
-      '<div class="mp-kv-item"><b>当前状态</b>' + (k.found ? '可用 (' + esc(k.version) + ')' : '未找到可用内核') + '</div>',
-      '<div class="mp-kv-item"><b>内核路径</b>' + esc(k.path || '无') + '</div>',
-    ].join('');
+    var badge = $('kernelPathBadge');
+    if (badge) {
+      badge.textContent = k.path || '未检测到内核';
+      badge.title = k.path || '';
+    }
 
     if (k.found && k.source === 'custom' && !$('kernelPathInput').value) {
       $('kernelPathInput').value = k.path;
@@ -943,23 +1175,15 @@
       $('kernelCandidates').innerHTML =
         '<span>本机已探测到：</span>' +
         cands.map(function (c) {
-          return '<button type="button" class="mp-btn small ghost" data-use-kernel="' + esc(c.path) + '">' +
+          return '<button type="button" class="mp-btn small outline" data-use-kernel="' + esc(c.path) + '">' +
             esc(c.version) + ' (' + esc(c.path) + ')</button>';
         }).join('');
-      var useBtns = $('kernelCandidates').querySelectorAll('[data-use-kernel]');
-      for (var i = 0; i < useBtns.length; i++) {
-        useBtns[i].addEventListener('click', function () {
-          var p = this.getAttribute('data-use-kernel');
-          $('kernelPathInput').value = p;
-          sendCmd({ action: 'kernel_set', path: p }, { busyText: '正在校验内核路径…', busyBtn: 'btnKernelSave' });
-        });
-      }
     } else {
       $('kernelCandidates').innerHTML = '';
     }
 
     $('kernelManualBox').innerHTML =
-      '<b>手动下载：</b>前往 <code>' + esc(md.releasesUrl || 'https://github.com/MetaCubeX/mihomo/releases/latest') + '</code>' +
+      '前往 <code>' + esc(md.releasesUrl || 'https://github.com/MetaCubeX/mihomo/releases/latest') + '</code>' +
       ' 下载 <code>' + esc(md.assetPattern || 'mihomo-windows-amd64-compatible-v*.zip') + '</code>，' +
       '解压后放到 <code>' + esc(md.targetPath || '') + '</code>（或任意目录后在上方填写路径）。';
   }
@@ -991,7 +1215,7 @@
       box.hidden = true;
       if (btn && !sending) {
         btn.disabled = false;
-        btn.textContent = '⚡ 测速并验 IP';
+        btn.textContent = '测速并验 IP';
       }
     }
   }
@@ -1134,6 +1358,16 @@
       segs[i].addEventListener('click', function () {
         switchTab(this.getAttribute('data-tab'));
       });
+      segs[i].addEventListener('keydown', function (ev) {
+        if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
+        ev.preventDefault();
+        var list = Array.prototype.slice.call(segs);
+        var idx = list.indexOf(this);
+        if (idx < 0) return;
+        var nextIdx = (idx + (ev.key === 'ArrowRight' ? 1 : -1) + list.length) % list.length;
+        list[nextIdx].focus();
+        switchTab(list[nextIdx].getAttribute('data-tab'));
+      });
     }
 
     $('btnOpenSettings').addEventListener('click', function () {
@@ -1167,8 +1401,44 @@
 
     $('providerSelect').addEventListener('change', function () {
       currentProviderId = this.value;
+      assignFilter = '';
+      if ($('assignFilterInput')) $('assignFilterInput').value = '';
       renderAssignTab();
       renderHeaderAndKpis();
+    });
+
+    $('assignFilterInput').addEventListener('input', function () {
+      assignFilter = this.value || '';
+      renderAssignTab();
+    });
+
+    $('btnDiscardDraft').addEventListener('click', function () {
+      if (currentProviderId) delete drafts[currentProviderId];
+      renderAssignTab();
+      showToast('已放弃未保存的修改', true);
+    });
+
+    $('assignTableWrap').addEventListener('change', function (ev) {
+      var target = ev.target;
+      if (!target || target.tagName !== 'SELECT') return;
+      var p = getProvider(currentProviderId);
+      var d = ensureDraft(p);
+      if (!d) return;
+      if (target.id === 'providerProxySelect') {
+        d.proxyChoice = target.value;
+        d.dirty = true;
+        $('dirtyBadge').hidden = false;
+        $('btnDiscardDraft').hidden = false;
+        $('providerLatCell').innerHTML = choiceLatencyHtml(target.value);
+        $('providerIpCell').innerHTML = ipCellHtml(target.value, null);
+      } else {
+        var key = target.getAttribute('data-acc-key');
+        if (key) {
+          d.accountChoices[key] = target.value;
+          d.dirty = true;
+          renderAssignTab();
+        }
+      }
     });
 
     $('perAccountToggle').addEventListener('change', function () {
@@ -1262,9 +1532,25 @@
     });
 
     $('btnRestore').addEventListener('click', function () {
-      drafts = {};
-      sendCmd({ action: 'restore_bindings' }, { busyText: '正在还原代理配置…', busyBtn: 'btnRestore' });
+      handleTwoStepConfirm('restore', this, '还原', '确认还原？', function () {
+        drafts = {};
+        sendCmd({ action: 'restore_bindings' }, { busyText: '正在还原代理配置…', busyBtn: 'btnRestore' });
+      });
     });
+
+    function openTrafficSubpageWithFilter(accName) {
+      trafficSubpageOpen = true;
+      trafficHistoryLimit = HISTORY_PAGE_SIZE;
+      lastHistoryRenderKey = '';
+      if (typeof accName === 'string') {
+        trafficFilter = accName;
+        $('connFilterInput').value = accName;
+      }
+      $('trafficMain').hidden = true;
+      $('trafficSubpage').hidden = false;
+      scrollToTopInstant();
+      renderTrafficTab();
+    }
 
     $('btnTrafficRefresh').addEventListener('click', function () {
       sendCmd({ action: 'traffic_refresh' }, { busyText: '正在刷新流量监控…', busyBtn: 'btnTrafficRefresh' });
@@ -1273,26 +1559,73 @@
       sendCmd({ action: 'traffic_refresh' }, { busyText: '正在刷新连接记录…', busyBtn: 'btnSubRefresh' });
     });
     $('btnTrafficReset').addEventListener('click', function () {
-      sendCmd({ action: 'traffic_reset' }, { busyText: '正在清零统计…', busyBtn: 'btnTrafficReset' });
+      handleTwoStepConfirm('btnTrafficReset', this, '清零', '确认清零？', function () {
+        sendCmd({ action: 'traffic_reset' }, { busyText: '正在清零统计…', busyBtn: 'btnTrafficReset' });
+      });
     });
     $('btnSubReset').addEventListener('click', function () {
-      sendCmd({ action: 'traffic_reset' }, { busyText: '正在清零统计…', busyBtn: 'btnSubReset' });
+      handleTwoStepConfirm('btnSubReset', this, '清零', '确认清零？', function () {
+        sendCmd({ action: 'traffic_reset' }, { busyText: '正在清零统计…', busyBtn: 'btnSubReset' });
+      });
     });
 
     $('btnShowAllConns').addEventListener('click', function () {
-      trafficSubpageOpen = true;
-      $('trafficMain').hidden = true;
-      $('trafficSubpage').hidden = false;
-      renderTrafficTab();
+      openTrafficSubpageWithFilter('');
     });
     $('btnBackTraffic').addEventListener('click', function () {
       trafficSubpageOpen = false;
+      trafficHistoryLimit = HISTORY_PAGE_SIZE;
+      lastHistoryRenderKey = '';
       $('trafficMain').hidden = false;
       $('trafficSubpage').hidden = true;
+      scrollToTopInstant();
     });
     $('connFilterInput').addEventListener('input', function () {
       trafficFilter = this.value || '';
+      trafficHistoryLimit = HISTORY_PAGE_SIZE;
       renderTrafficTab();
+    });
+
+    var activeFilterBtns = document.querySelectorAll('#connActiveFilter .mp-rank-btn');
+    for (var af = 0; af < activeFilterBtns.length; af++) {
+      activeFilterBtns[af].addEventListener('click', function () {
+        trafficConnOnlyActive = this.getAttribute('data-active-filter') === 'active';
+        for (var j = 0; j < activeFilterBtns.length; j++) {
+          activeFilterBtns[j].classList.toggle('active', activeFilterBtns[j] === this);
+        }
+        trafficHistoryLimit = HISTORY_PAGE_SIZE;
+        renderTrafficTab();
+      });
+    }
+
+    function bindTrafficCardDelegates(wrapId) {
+      var wrap = $(wrapId);
+      if (!wrap) return;
+      wrap.addEventListener('click', function (ev) {
+        var moreBtn = ev.target && ev.target.closest ? ev.target.closest('[data-toggle-more]') : null;
+        if (moreBtn) {
+          var kind = moreBtn.getAttribute('data-toggle-more');
+          if (kind === 'live') trafficLiveExpanded = !trafficLiveExpanded;
+          else if (kind === 'rank') trafficRankExpanded = !trafficRankExpanded;
+          renderTrafficTab();
+          return;
+        }
+        var row = ev.target && ev.target.closest ? ev.target.closest('[data-acc-filter]') : null;
+        if (row) {
+          var acc = row.getAttribute('data-acc-filter') || '';
+          if (acc) openTrafficSubpageWithFilter(acc);
+        }
+      });
+    }
+    bindTrafficCardDelegates('trafficLiveWrap');
+    bindTrafficCardDelegates('trafficRankWrap');
+
+    $('trafficHistoryWrap').addEventListener('click', function (ev) {
+      var more = ev.target && ev.target.closest ? ev.target.closest('[data-history-more]') : null;
+      if (more) {
+        trafficHistoryLimit += 30;
+        renderTrafficTab();
+      }
     });
 
     var rankBtns = document.querySelectorAll('#trafficRankFilters .mp-rank-btn');
@@ -1303,6 +1636,53 @@
           rankBtns[j].classList.toggle('active', rankBtns[j] === this);
         }
         renderTrafficTab();
+      });
+    }
+
+    $('sourcesList').addEventListener('click', function (ev) {
+      var rBtn = ev.target && ev.target.closest ? ev.target.closest('[data-src-refresh]') : null;
+      if (rBtn) {
+        sendCmd({ action: 'source_refresh', sourceId: rBtn.getAttribute('data-src-refresh') }, { busyText: '正在更新订阅…', waitMs: 30000 });
+        return;
+      }
+      var dBtn = ev.target && ev.target.closest ? ev.target.closest('[data-src-del]') : null;
+      if (dBtn) {
+        var sid = dBtn.getAttribute('data-src-del');
+        handleTwoStepConfirm('src:' + sid, dBtn, '删除', '确认删除？', function () {
+          sendCmd({ action: 'source_delete', sourceId: sid }, { busyText: '正在删除订阅…' });
+        });
+      }
+    });
+
+    $('nodesTableWrap').addEventListener('click', function (ev) {
+      var tBtn = ev.target && ev.target.closest ? ev.target.closest('[data-toggle-grp]') : null;
+      if (tBtn) {
+        var gid = tBtn.getAttribute('data-toggle-grp');
+        expandedGroups[gid] = !expandedGroups[gid];
+        renderNodesTab();
+        return;
+      }
+      var moreBtn = ev.target && ev.target.closest ? ev.target.closest('[data-nodes-more]') : null;
+      if (moreBtn) {
+        nodesExpanded = !nodesExpanded;
+        renderNodesTab();
+      }
+    });
+
+    $('nodesFilterInput').addEventListener('input', function () {
+      nodesFilter = this.value || '';
+      renderNodesTab();
+    });
+
+    var nodeFilterBtns = document.querySelectorAll('#nodesStatusFilters .mp-rank-btn');
+    for (var nf = 0; nf < nodeFilterBtns.length; nf++) {
+      nodeFilterBtns[nf].addEventListener('click', function () {
+        nodesStatusFilter = this.getAttribute('data-node-filter') || 'all';
+        for (var j = 0; j < nodeFilterBtns.length; j++) {
+          nodeFilterBtns[j].classList.toggle('active', nodeFilterBtns[j] === this);
+        }
+        nodesExpanded = false;
+        renderNodesTab();
       });
     }
 
@@ -1329,7 +1709,14 @@
       sendCmd(
         { action: 'source_add', name: $('subNameInput').value.trim(), url: url },
         { busyText: '正在拉取并导入订阅…', busyBtn: 'btnAddSub', waitMs: 30000 },
-      );
+      ).then(function (ok) {
+        if (ok && !S.error && (!S.last || S.last.ok !== false)) {
+          $('subUrlInput').value = '';
+          $('subNameInput').value = '';
+          importDrawerOpen = false;
+          $('importDrawer').hidden = true;
+        }
+      });
     });
 
     $('btnImportPaste').addEventListener('click', function () {
@@ -1338,7 +1725,14 @@
       sendCmd(
         { action: 'source_import', name: $('pasteNameInput').value.trim(), content: content },
         { busyText: '正在解析导入节点…', busyBtn: 'btnImportPaste', waitMs: 25000 },
-      );
+      ).then(function (ok) {
+        if (ok && !S.error && (!S.last || S.last.ok !== false)) {
+          $('pasteContentInput').value = '';
+          $('pasteNameInput').value = '';
+          importDrawerOpen = false;
+          $('importDrawer').hidden = true;
+        }
+      });
     });
 
     $('btnTestDelays').addEventListener('click', function () {
@@ -1356,7 +1750,34 @@
     });
 
     $('globalProxyModeSelect').addEventListener('change', function () {
-      $('globalProxyTargetField').hidden = this.value !== 'manual';
+      syncGlobalProxyControls();
+    });
+
+    $('probeTargetsList').addEventListener('change', function (ev) {
+      var cb = ev.target;
+      if (!cb || !cb.hasAttribute('data-probe-idx')) return;
+      var idx = Number(cb.getAttribute('data-probe-idx'));
+      if (probeDraft && probeDraft[idx]) probeDraft[idx].enabled = cb.checked;
+    });
+
+    $('probeTargetsList').addEventListener('click', function (ev) {
+      var del = ev.target && ev.target.closest ? ev.target.closest('[data-probe-del]') : null;
+      if (!del || del.disabled) return;
+      if (!probeDraft || probeDraft.length <= 1) {
+        showToast('请至少保留一个业务连通性测试地址', false);
+        return;
+      }
+      var idx = Number(del.getAttribute('data-probe-del'));
+      probeDraft.splice(idx, 1);
+      renderProbeList();
+    });
+
+    $('kernelCandidates').addEventListener('click', function (ev) {
+      var btn = ev.target && ev.target.closest ? ev.target.closest('[data-use-kernel]') : null;
+      if (!btn) return;
+      var p = btn.getAttribute('data-use-kernel');
+      $('kernelPathInput').value = p;
+      sendCmd({ action: 'kernel_set', path: p }, { busyText: '正在校验内核路径…', busyBtn: 'btnKernelSave' });
     });
 
     $('btnGlobalProxySave').addEventListener('click', function () {
@@ -1390,7 +1811,7 @@
       $('newProbeName').value = '';
       $('newProbeUrl').value = '';
       renderProbeList();
-      showToast('已添加到底部列表，点击「保存测试配置」生效', true);
+      showToast('已添加到底部列表，点击「保存配置」生效', true);
     });
 
     $('btnProbesSave').addEventListener('click', function () {
