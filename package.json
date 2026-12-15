@@ -1,6 +1,6 @@
 {
   "name": "magpie-mihomo-proxy",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Magpie plugin for Windows: standalone mihomo core manager, verified exit-IP deduplication, per-account proxy assignment, and real-time traffic monitoring",
   "type": "module",
   "main": "./index.mjs",
