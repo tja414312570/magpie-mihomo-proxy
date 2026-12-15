@@ -41,6 +41,7 @@ import {
   listProvidersWithAccounts,
   loginsPath,
   providersPath,
+  pruneRemovedAccountProxies,
   readGlobalProxySnapshot,
   readMagpieAccountHealth,
   readMagpieGlobalProxy,
@@ -1735,16 +1736,76 @@ export async function runHost(options = {}) {
   Object.assign(store, loadStore());
 
   const cmdAction = String(options?.cmd?.action || '');
-  if (!error && cmdAction !== 'restore_bindings' && cmdAction !== 'core_stop') {
+  if (!error && cmdAction !== 'restore_bindings') {
     try {
-      await autoBindNewAccountsIfEnabled(store);
-    } catch { /* best effort auto-bind */ }
+      await pruneRemovedAccountsIfNeeded(store);
+    } catch { /* best effort prune */ }
+    if (cmdAction !== 'core_stop') {
+      try {
+        await autoBindNewAccountsIfEnabled(store);
+      } catch { /* best effort auto-bind */ }
+    }
   }
 
   const state = await collectState(store, last, error);
   writeJson(STATE_JSON, state);
   writePageStateJs(state);
   return state;
+}
+
+/**
+ * Prune stale per-account bindings and plugin-managed accountProxies when
+ * accounts are removed from Magpie. Skips safely if logins.json is unreadable.
+ */
+export async function pruneRemovedAccountsIfNeeded(store, opts = {}) {
+  const listed = opts.listed || listProvidersWithAccounts();
+  if (!listed?.loginsOk) return 0;
+
+  const validKeysByProvider = new Map(
+    (listed.providers || []).map((p) => [p.id, new Set((p.accounts || []).map((a) => a.key))]),
+  );
+
+  let prunedBindings = 0;
+  let storeChanged = false;
+
+  for (const [pid, b] of Object.entries(store.bindings || {})) {
+    if (!b || typeof b !== 'object' || !validKeysByProvider.has(pid)) continue;
+    const valid = validKeysByProvider.get(pid);
+
+    if (b.accountNodes && typeof b.accountNodes === 'object') {
+      for (const k of Object.keys(b.accountNodes)) {
+        if (!valid.has(k)) {
+          delete b.accountNodes[k];
+          prunedBindings++;
+          storeChanged = true;
+        }
+      }
+    }
+
+    if (Array.isArray(b.knownAccountKeys)) {
+      const nextKnown = b.knownAccountKeys.filter((k) => valid.has(k));
+      if (nextKnown.length !== b.knownAccountKeys.length) {
+        prunedBindings += b.knownAccountKeys.length - nextKnown.length;
+        b.knownAccountKeys = nextKnown;
+        storeChanged = true;
+      }
+    }
+  }
+
+  const prunedProxies = opts.skipProviderPrune ? 0 : pruneRemovedAccountProxies(validKeysByProvider);
+  if (storeChanged) saveStore(store);
+
+  if ((storeChanged || prunedProxies > 0) && !opts.skipCoreReload) {
+    const st = await coreStatus(store);
+    if (st.running && getEnabledNodes(store).length > 0) {
+      const exitChecks = readJson(EXIT_CHECKS_JSON, {});
+      const serviceChecks = readJson(SERVICE_CHECKS_JSON, {});
+      await ensureCoreAndSyncPort(store, detectKernel(store), { exitChecks, serviceChecks });
+      invalidateStreamContext();
+    }
+  }
+
+  return prunedBindings + prunedProxies;
 }
 
 async function autoBindNewAccountsIfEnabled(store) {
@@ -2033,7 +2094,7 @@ function startWatchdog() {
         }
       } else {
         syncTrafficStream(store, false);
-        if (st.wantRunning && store.nodes.length > 0) {
+        if (st.wantRunning && getEnabledNodes(store).length > 0) {
           const kernel = detectKernel(store);
           if (kernel.found) {
             const exitChecks = readJson(EXIT_CHECKS_JSON, {});
@@ -2052,6 +2113,8 @@ function startWatchdog() {
       }
       if (!isProbeJobRunning() && !cmdInFlight && (stateChanged || magpieConfigSignature() !== lastMagpieConfigSig)) {
         Object.assign(store, loadStore());
+        const prunedCount = await pruneRemovedAccountsIfNeeded(store);
+        if (prunedCount > 0) stateChanged = true;
         const autoBound = await autoBindNewAccountsIfEnabled(store);
         if (autoBound.length > 0) stateChanged = true;
         const lastCmdRec = readJson(LAST_CMD_JSON, {});

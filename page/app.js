@@ -339,10 +339,15 @@
         });
         d.accountChoices = freshMap;
       } else {
+        var validAccKeys = {};
         (provider.accounts || []).forEach(function (a) {
+          validAccKeys[a.key] = true;
           if (!Object.prototype.hasOwnProperty.call(d.accountChoices, a.key)) {
             d.accountChoices[a.key] = a.currentChoice || '__follow__';
           }
+        });
+        Object.keys(d.accountChoices || {}).forEach(function (k) {
+          if (!validAccKeys[k]) delete d.accountChoices[k];
         });
       }
     }
