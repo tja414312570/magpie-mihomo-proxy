@@ -402,10 +402,16 @@
   }
 
   function sortedTargets(list, providerId) {
+    var excludeRisky = !(S.settings && S.settings.excludeRiskyNodes === false);
     return (list || []).slice().sort(function (a, b) {
       var af = providerId && targetFailsProvider(a, providerId) ? 1 : 0;
       var bf = providerId && targetFailsProvider(b, providerId) ? 1 : 0;
       if (af !== bf) return af - bf;
+      if (excludeRisky) {
+        var ar = a.riskReason ? 1 : 0;
+        var br = b.riskReason ? 1 : 0;
+        if (ar !== br) return ar - br;
+      }
       var da = typeof a.bestDelay === 'number' ? a.bestDelay : 999999;
       var db = typeof b.bestDelay === 'number' ? b.bestDelay : 999999;
       if (da !== db) return da - db;
@@ -446,6 +452,7 @@
       grouped[gKey].forEach(function (t) {
         var shortName = formatPlainNodeName(t.name);
         if (typeof t.bestDelay === 'number') shortName += ' · ' + t.bestDelay + 'ms';
+        if (t.riskReason) shortName += ' (风险)';
         if (providerId && targetFailsProvider(t, providerId)) shortName += ' (异常)';
         if (t.sourceDisabled) shortName += ' (订阅已禁用)';
         else if (t.retired) shortName += ' (旧)';
@@ -1134,12 +1141,15 @@
       var isExp = !!expandedGroups[t.id];
       var activeLabel = targetActiveDetail(t);
       var disabledBadge = t.sourceDisabled ? ' <span class="mp-tag">订阅已禁用</span>' : '';
+      var riskBadge = t.riskReason
+        ? (' <span class="mp-tag warn" title="命中风险规则：' + esc(t.riskReason) + '">风险</span>')
+        : '';
       var nameCell = (t.isGroup
         ? '<button type="button" class="mp-group-toggle" data-toggle-grp="' + esc(t.id) + '" title="' + esc(t.name) + '">' +
             '<span>' + (isExp ? '▾' : '▸') + '</span>' +
             '<span>' + nodeDisplayHtml(t.name) + '</span>' +
           '</button>'
-        : '<span class="mp-acc-name" title="' + esc(t.name) + '">' + nodeDisplayHtml(t.name) + '</span>') + disabledBadge;
+        : '<span class="mp-acc-name" title="' + esc(t.name) + '">' + nodeDisplayHtml(t.name) + '</span>') + riskBadge + disabledBadge;
       var protoCell = (t.isGroup
         ? '<span class="mp-proto-pill">' + t.members.length + ' 协议整合</span>' +
           (t.bestMember ? ' <span class="mp-acc-meta">最优 ' + esc(t.bestMember.type) + '</span>' : '')
@@ -1206,7 +1216,8 @@
         return Object.assign({}, p);
       });
     }
-    $('autoFailoverToggle').checked = settings.autoFailover !== false;
+    var failoverMode = settings.autoFailoverMode || (settings.autoFailover === false ? 'off' : 'same-region');
+    if ($('autoFailoverModeSelect')) $('autoFailoverModeSelect').value = failoverMode;
 
     var singleProbe = probeDraft.length <= 1;
     $('probeTargetsList').innerHTML = probeDraft.map(function (pt, idx) {
@@ -1245,6 +1256,12 @@
   function syncAutoBindControls() {
     var row = $('autoBindProvidersRow');
     var toggle = $('autoBindNewToggle');
+    if (row && toggle) row.classList.toggle('is-disabled', !toggle.checked);
+  }
+
+  function syncRiskExcludeControls() {
+    var row = $('riskExcludeRulesRow');
+    var toggle = $('excludeRiskyToggle');
     if (row && toggle) row.classList.toggle('is-disabled', !toggle.checked);
   }
 
@@ -1310,6 +1327,13 @@
     $('autoBindNewToggle').checked = settings.autoBindNewAccounts !== false;
     renderAutoBindProviders();
     syncAutoBindControls();
+    if ($('excludeRiskyToggle')) $('excludeRiskyToggle').checked = settings.excludeRiskyNodes !== false;
+    if ($('riskExcludeRulesInput')) {
+      $('riskExcludeRulesInput').value = Array.isArray(settings.riskExcludeRules)
+        ? settings.riskExcludeRules.join(', ')
+        : '';
+    }
+    syncRiskExcludeControls();
     $('networkEffectiveHint').textContent =
       '当前生效：' + (eff.label || '自动') + (eff.name ? ' · 直出不走本机 TUN' : '');
 
@@ -1691,9 +1715,11 @@
         return;
       }
 
-      // Filter out targets that failed this provider's relevant probes, then dedupe by exit IP
+      // Filter out targets that failed this provider's relevant probes, and optionally risky nodes, then dedupe by exit IP
       var healthyOnly = activeTargets.filter(function (t) { return !targetFailsProvider(t, p.id); });
-      var basePool = healthyOnly.length > 0 ? healthyOnly : activeTargets;
+      var excludeRisky = !(S.settings && S.settings.excludeRiskyNodes === false);
+      var cleanHealthy = excludeRisky ? healthyOnly.filter(function (t) { return !t.riskReason; }) : healthyOnly;
+      var basePool = cleanHealthy.length > 0 ? cleanHealthy : (healthyOnly.length > 0 ? healthyOnly : activeTargets);
       var sorted = sortedTargets(basePool, p.id);
       var uniqueIpPool = [];
       var fallbackPool = [];
@@ -2063,11 +2089,13 @@
     });
 
     $('btnProbesSave').addEventListener('click', function () {
+      var afMode = $('autoFailoverModeSelect') ? $('autoFailoverModeSelect').value : 'same-region';
       sendCmd(
         {
           action: 'probes_save',
           probeTargets: probeDraft || [],
-          autoFailover: $('autoFailoverToggle').checked,
+          autoFailoverMode: afMode,
+          autoFailover: afMode !== 'off',
         },
         { busyText: '正在保存业务连通性测试配置…', busyBtn: 'btnProbesSave', resetProbeDraft: true },
       );
@@ -2076,6 +2104,12 @@
     $('autoBindNewToggle').addEventListener('change', function () {
       syncAutoBindControls();
     });
+
+    if ($('excludeRiskyToggle')) {
+      $('excludeRiskyToggle').addEventListener('change', function () {
+        syncRiskExcludeControls();
+      });
+    }
 
     $('autoBindProvidersList').addEventListener('click', function (ev) {
       var chip = ev.target && ev.target.closest ? ev.target.closest('[data-ab-prov]') : null;
@@ -2101,6 +2135,8 @@
           mergeByIp: $('mergeByIpToggle').checked,
           autoBindNewAccounts: $('autoBindNewToggle').checked,
           autoBindProviders: autoBindProvidersDraft || [],
+          excludeRiskyNodes: $('excludeRiskyToggle') ? $('excludeRiskyToggle').checked : true,
+          riskExcludeRules: $('riskExcludeRulesInput') ? $('riskExcludeRulesInput').value : undefined,
         },
         { busyText: '正在保存网卡与整合设置…', busyBtn: 'btnNetworkSave', waitMs: 25000, resetAutoBindDraft: true },
       );

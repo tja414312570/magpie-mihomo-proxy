@@ -5,6 +5,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_PROBE_TARGETS,
+  DEFAULT_RISK_EXCLUDE_RULES,
   atomicWriteText,
   buildLogicalTargets,
   dataDir,
@@ -12,6 +13,9 @@ import {
   getEnabledNodes,
   getTargetMap,
   loadStore,
+  matchNodeRisk,
+  normalizeAutoFailoverMode,
+  normalizeRiskRules,
   removeSource,
   saveStore,
   setSourceEnabled,
@@ -321,7 +325,7 @@ function writeLiveJs({ coreRunning, traffic, progress, partial, completedAt, fro
 function appendFailoverLog(entries) {
   if (!Array.isArray(entries) || entries.length === 0) return;
   const prev = readJson(FAILOVER_LOG_JSON, []);
-  const list = [...entries, ...(Array.isArray(prev) ? prev : [])].slice(0, 30);
+  const list = [...entries, ...(Array.isArray(prev) ? prev : [])].slice(0, 80);
   writeJson(FAILOVER_LOG_JSON, list);
 }
 
@@ -337,6 +341,72 @@ function choiceFromStoredProxy(proxyUrl, targetMap, userMap, targets) {
   if (targetMap.has(tid)) return tid;
   const container = targets.find((t) => t.members?.some((m) => m.id === tid));
   return container ? container.id : '__external__';
+}
+
+const REGION_ALIASES = [
+  ['US', ['united states', 'usa', '美国', '美西', '美东', '洛杉矶', '圣何塞', '西雅图', '硅谷', '纽约', '达拉斯', '芝加哥', '凤凰城', '弗吉尼亚', '🇺🇸']],
+  ['JP', ['japan', '日本', '东京', '大阪', '🇯🇵']],
+  ['SG', ['singapore', '新加坡', '狮城', '🇸🇬']],
+  ['HK', ['hong kong', 'hongkong', '香港', '🇭🇰']],
+  ['TW', ['taiwan', '台湾', '台北', '新北', '🇹🇼']],
+  ['KR', ['korea', 'south korea', '韩国', '首尔', '🇰🇷']],
+  ['GB', ['united kingdom', 'britain', 'england', '英国', '伦敦', '🇬🇧']],
+  ['DE', ['germany', '德国', '法兰克福', '🇩🇪']],
+  ['FR', ['france', '法国', '巴黎', '🇫🇷']],
+  ['NL', ['netherlands', '荷兰', '阿姆斯特丹', '🇳🇱']],
+  ['CA', ['canada', '加拿大', '多伦多', '温哥华', '🇨🇦']],
+  ['AU', ['australia', '澳大利亚', '澳洲', '悉尼', '墨尔本', '🇦🇺']],
+  ['IN', ['india', '印度', '孟买', '新德里', '🇮🇳']],
+  ['TR', ['turkey', 'türkiye', '土耳其', '伊斯坦布尔', '🇹🇷']],
+  ['MY', ['malaysia', '马来西亚', '吉隆坡', '🇲🇾']],
+  ['TH', ['thailand', '泰国', '曼谷', '🇹🇭']],
+  ['VN', ['vietnam', '越南', '胡志明', '河内', '🇻🇳']],
+  ['ID', ['indonesia', '印度尼西亚', '印尼', '雅加达', '🇮🇩']],
+  ['PH', ['philippines', '菲律宾', '马尼拉', '🇵🇭']],
+  ['AE', ['united arab emirates', 'dubai', '阿联酋', '迪拜', '🇦🇪']],
+  ['CH', ['switzerland', '瑞士', '苏黎世', '🇨🇭']],
+  ['RU', ['russia', '俄罗斯', '莫斯科', '🇷🇺']],
+  ['BR', ['brazil', '巴西', '圣保罗', '🇧🇷']],
+];
+
+/** Extract normalized ISO-2 country/region key from a target's exit IP or name. */
+export function targetCountryKey(target) {
+  if (!target) return '';
+  const cc = String(target.exitIp?.countryCode || '').trim().toUpperCase();
+  if (/^[A-Z]{2}$/.test(cc)) return cc;
+  const haystacks = [target.exitIp?.country, target.name]
+    .filter(Boolean)
+    .map((v) => String(v).toLowerCase());
+  for (const [code, aliases] of REGION_ALIASES) {
+    if (haystacks.some((h) => aliases.some((a) => h.includes(a)))) return code;
+  }
+  return cc;
+}
+
+const FAILOVER_COOLDOWN_MS = 30 * 60 * 1000;
+const FAILOVER_DAILY_WINDOW_MS = 24 * 60 * 60 * 1000;
+const FAILOVER_DAILY_MAX = 2;
+
+/** Return true if an account hit the 30-min cooldown or >=2 failovers within 24h. */
+export function isAccountInFailoverCooldown(providerId, accountKey, logEntries, nowMs = Date.now()) {
+  const list = Array.isArray(logEntries) ? logEntries : readJson(FAILOVER_LOG_JSON, []);
+  if (!Array.isArray(list) || list.length === 0) return false;
+  let dailyCount = 0;
+  for (const entry of list) {
+    if (!entry || entry.providerId !== providerId || entry.accountKey !== accountKey) continue;
+    // Skip onboarding auto-bind entries that had no prior target.
+    if (!entry.fromTargetId && String(entry.reason || '').includes('新增账号')) continue;
+    const ts = typeof entry.at === 'number' ? entry.at : Date.parse(entry.at || '');
+    if (!Number.isFinite(ts)) continue;
+    const age = nowMs - ts;
+    if (age < 0) continue;
+    if (age < FAILOVER_COOLDOWN_MS) return true;
+    if (age < FAILOVER_DAILY_WINDOW_MS) {
+      dailyCount += 1;
+      if (dailyCount >= FAILOVER_DAILY_MAX) return true;
+    }
+  }
+  return false;
 }
 
 function buildNameMaps(store, targets) {
@@ -472,6 +542,12 @@ async function probeTargetForProbes(store, target, probes, serviceChecks) {
  * optionally replace broken proxies with verified healthy, distinct-exit-IP targets.
  */
 async function healProviderAccounts(store, providerId, opts = {}) {
+  const isAuto = !!opts.isAuto;
+  const failoverMode = normalizeAutoFailoverMode(store.settings);
+  if (isAuto && failoverMode === 'off') {
+    return { tested: 0, failed: 0, replaced: [], message: '自动故障转移已关闭' };
+  }
+
   const exitChecks = opts.exitChecks || readJson(EXIT_CHECKS_JSON, {});
   const serviceChecks = opts.serviceChecks || readJson(SERVICE_CHECKS_JSON, {});
   const targets = buildLogicalTargets(store, exitChecks);
@@ -509,9 +585,12 @@ async function healProviderAccounts(store, providerId, opts = {}) {
     };
   });
 
-  const suspects = boundAccounts.filter(
-    (x) => x.target && (x.quotaStale || x.cachedFailed || opts.checkAll),
-  );
+  const failoverLogs = isAuto ? readJson(FAILOVER_LOG_JSON, []) : [];
+  const suspects = boundAccounts.filter((x) => {
+    if (!x.target) return false;
+    if (isAuto && isAccountInFailoverCooldown(providerId, x.account.key, failoverLogs)) return false;
+    return x.quotaStale || x.cachedFailed || opts.checkAll;
+  });
 
   if (suspects.length === 0) {
     return { tested: 0, failed: 0, replaced: [], message: '所有已绑定账号当前均健康，无需替换' };
@@ -547,18 +626,34 @@ async function healProviderAccounts(store, providerId, opts = {}) {
     };
   }
 
-  // Build healthy candidate pool avoiding IPs already used by healthy accounts
+  // Build healthy candidate pool avoiding IPs and targets already used by healthy accounts
   const failedAccountKeys = new Set(confirmedFailed.map((x) => x.account.key));
   const usedIpsByHealthy = new Set();
+  const usedTargetCounts = new Map();
   const failedTargetIds = new Set(confirmedFailed.map((x) => x.targetId));
 
   for (const x of boundAccounts) {
     if (failedAccountKeys.has(x.account.key)) continue;
+    if (x.targetId && x.targetId !== '__follow__' && x.targetId !== 'direct' && x.targetId !== '__external__') {
+      usedTargetCounts.set(x.targetId, (usedTargetCounts.get(x.targetId) || 0) + 1);
+    }
     if (x.target?.exitIp?.ip) usedIpsByHealthy.add(x.target.exitIp.ip);
   }
 
+  const excludeRisky = store.settings?.excludeRiskyNodes !== false;
+  const riskRules = Array.isArray(store.settings?.riskExcludeRules)
+    ? store.settings.riskExcludeRules
+    : DEFAULT_RISK_EXCLUDE_RULES;
+  const isRiskyTarget = (t) => matchNodeRisk(t, t.exitIp, riskRules).risky;
+
   const sortedCandidates = targets
-    .filter((t) => !t.retired && !failedTargetIds.has(t.id) && typeof t.bestDelay === 'number')
+    .filter((t) => {
+      if (t.retired || failedTargetIds.has(t.id) || typeof t.bestDelay !== 'number') return false;
+      if (excludeRisky && isRiskyTarget(t)) return false;
+      // Never auto-failover onto nodes without verified exit IP
+      if (isAuto && !t.exitIp?.ip) return false;
+      return true;
+    })
     .sort((a, b) => a.bestDelay - b.bestDelay);
 
   const verifiedHealthyCache = new Map();
@@ -586,19 +681,33 @@ async function healProviderAccounts(store, providerId, opts = {}) {
   const accountUrlsToApply = {};
 
   for (const f of confirmedFailed) {
+    if (isAuto && isAccountInFailoverCooldown(providerId, f.account.key, failoverLogs)) continue;
+    const fromCountry = targetCountryKey(f.target);
+    const regionPool = isAuto && failoverMode === 'same-region' && fromCountry
+      ? sortedCandidates.filter((cand) => targetCountryKey(cand) === fromCountry)
+      : sortedCandidates;
+
     let chosen = null;
-    // Pass 1: unique unused exit IP
-    for (const cand of sortedCandidates) {
+    // Pass 1: unused target AND unused verified exit IP (prevents piling)
+    for (const cand of regionPool) {
+      if ((usedTargetCounts.get(cand.id) || 0) > 0) continue;
       const ip = cand.exitIp?.ip || '';
+      if (isAuto && !ip) continue;
       if (ip && usedIpsByHealthy.has(ip)) continue;
       if (await isCandidateHealthy(cand)) {
         chosen = cand;
         break;
       }
     }
-    // Pass 2: fallback to any verified healthy node if unique IPs exhausted
-    if (!chosen) {
-      for (const cand of sortedCandidates) {
+    // Pass 2 (manual only): pick least-loaded healthy candidate; auto mode prefers skipping over piling
+    if (!chosen && !isAuto) {
+      const byLoad = regionPool.slice().sort((a, b) => {
+        const ca = usedTargetCounts.get(a.id) || 0;
+        const cb = usedTargetCounts.get(b.id) || 0;
+        if (ca !== cb) return ca - cb;
+        return a.bestDelay - b.bestDelay;
+      });
+      for (const cand of byLoad) {
         if (await isCandidateHealthy(cand)) {
           chosen = cand;
           break;
@@ -607,6 +716,7 @@ async function healProviderAccounts(store, providerId, opts = {}) {
     }
     if (!chosen) continue;
 
+    usedTargetCounts.set(chosen.id, (usedTargetCounts.get(chosen.id) || 0) + 1);
     if (chosen.exitIp?.ip) usedIpsByHealthy.add(chosen.exitIp.ip);
     binding.accountNodes[f.account.key] = chosen.id;
     accountUrlsToApply[f.account.key] = proxyUrlForAccount(store, providerId, f.account.key);
@@ -1045,11 +1155,19 @@ async function executeCommand(cmd, store) {
     const autoBindProviders = Array.isArray(cmd.autoBindProviders)
       ? Array.from(new Set(cmd.autoBindProviders.map((x) => String(x || '').trim()).filter(Boolean)))
       : (Array.isArray(store.settings?.autoBindProviders) ? store.settings.autoBindProviders : []);
+    const excludeRiskyNodes =
+      cmd.excludeRiskyNodes === undefined ? store.settings?.excludeRiskyNodes !== false : cmd.excludeRiskyNodes !== false;
+    const riskExcludeRules =
+      cmd.riskExcludeRules === undefined
+        ? (Array.isArray(store.settings?.riskExcludeRules) ? store.settings.riskExcludeRules : [...DEFAULT_RISK_EXCLUDE_RULES])
+        : normalizeRiskRules(cmd.riskExcludeRules);
     store.settings = {
       ...store.settings,
       mergeByIp,
       autoBindNewAccounts,
       autoBindProviders,
+      excludeRiskyNodes,
+      riskExcludeRules,
       interfaceMode: mode,
       interfaceName: ifaceName,
     };
@@ -1137,15 +1255,21 @@ async function executeCommand(cmd, store) {
       });
     }
     if (cleaned.length === 0) throw new Error('请至少保留一个有效的 http(s):// 测试地址');
+    const autoFailoverMode = cmd.autoFailoverMode !== undefined
+      ? normalizeAutoFailoverMode({ autoFailoverMode: cmd.autoFailoverMode })
+      : (cmd.autoFailover === false ? 'off' : normalizeAutoFailoverMode(store.settings));
+    const autoFailover = autoFailoverMode !== 'off';
     store.settings = {
       ...store.settings,
-      autoFailover: cmd.autoFailover !== false,
+      autoFailover,
+      autoFailoverMode,
       probeTargets: cleaned,
     };
     saveStore(store);
+    const modeLabel = autoFailoverMode === 'off' ? '关闭' : autoFailoverMode === 'any' ? '允许跨区' : '仅同区域';
     return {
       ok: true,
-      message: `已保存 ${cleaned.length} 项连通性测试地址（自动故障转移=${store.settings.autoFailover ? '开启' : '关闭'}）`,
+      message: `已保存 ${cleaned.length} 项连通性测试地址（自动故障转移=${modeLabel}）`,
       at: now(),
     };
   }
@@ -1565,11 +1689,18 @@ async function collectState(store, last, error) {
   const failoverLog = readJson(FAILOVER_LOG_JSON, []);
   const lastCmdRec = readJson(LAST_CMD_JSON, {});
 
-  const enrichedTargets = targets.map((t) => ({
-    ...t,
-    proxyUrl: proxyUrlForNode(store, t.id),
-    serviceStatus: aggregateTargetServiceStatus(t, serviceChecks),
-  }));
+  const riskRules = Array.isArray(store.settings?.riskExcludeRules)
+    ? store.settings.riskExcludeRules
+    : DEFAULT_RISK_EXCLUDE_RULES;
+  const enrichedTargets = targets.map((t) => {
+    const risk = matchNodeRisk(t, t.exitIp, riskRules);
+    return {
+      ...t,
+      proxyUrl: proxyUrlForNode(store, t.id),
+      serviceStatus: aggregateTargetServiceStatus(t, serviceChecks),
+      riskReason: risk.risky ? risk.reason : '',
+    };
+  });
   const enrichedTargetMap = new Map(enrichedTargets.map((t) => [t.id, t]));
 
   const enrichedProviders = providers.map((p) => {
@@ -1698,7 +1829,7 @@ async function collectState(store, last, error) {
     providers: enrichedProviders,
     hasRestore,
     traffic,
-    failoverLog: Array.isArray(failoverLog) ? failoverLog : [],
+    failoverLog: Array.isArray(failoverLog) ? failoverLog.slice(0, 30) : [],
     last: last || null,
     error: error || null,
   };
@@ -1892,11 +2023,19 @@ async function autoBindNewAccountsIfEnabled(store) {
         const svc = aggregateTargetServiceStatus(t, serviceChecks);
         return !probes.some((pt) => svc[pt.id]?.ok === false);
       };
+      const excludeRisky = store.settings?.excludeRiskyNodes !== false;
+      const riskRules = Array.isArray(store.settings?.riskExcludeRules)
+        ? store.settings.riskExcludeRules
+        : DEFAULT_RISK_EXCLUDE_RULES;
+      const isClean = (t) => !excludeRisky || !matchNodeRisk(t, t.exitIp, riskRules).risky;
 
       const sortedTargets = activeTargets.slice().sort((a, b) => {
         const ah = isHealthy(a) ? 0 : 1;
         const bh = isHealthy(b) ? 0 : 1;
         if (ah !== bh) return ah - bh;
+        const ac = isClean(a) ? 0 : 1;
+        const bc = isClean(b) ? 0 : 1;
+        if (ac !== bc) return ac - bc;
         const da = typeof a.bestDelay === 'number' ? a.bestDelay : 999999;
         const db = typeof b.bestDelay === 'number' ? b.bestDelay : 999999;
         if (da !== db) return da - db;
@@ -1906,12 +2045,15 @@ async function autoBindNewAccountsIfEnabled(store) {
       const assignedKeys = [];
       for (const acc of newAccs) {
         let chosen =
+          sortedTargets.find((t) => isHealthy(t) && isClean(t) && typeof t.bestDelay === 'number' && t.exitIp?.ip && !usedIps.has(t.exitIp.ip)) ||
+          sortedTargets.find((t) => isHealthy(t) && isClean(t) && typeof t.bestDelay === 'number' && (usedTargetCounts.get(t.id) || 0) === 0) ||
           sortedTargets.find((t) => isHealthy(t) && typeof t.bestDelay === 'number' && t.exitIp?.ip && !usedIps.has(t.exitIp.ip)) ||
           sortedTargets.find((t) => isHealthy(t) && typeof t.bestDelay === 'number' && (usedTargetCounts.get(t.id) || 0) === 0);
 
         if (!chosen) {
+          const cleanHealthyPool = sortedTargets.filter((t) => isHealthy(t) && isClean(t));
           const healthyPool = sortedTargets.filter((t) => isHealthy(t));
-          const pool = healthyPool.length > 0 ? healthyPool : sortedTargets;
+          const pool = cleanHealthyPool.length > 0 ? cleanHealthyPool : healthyPool.length > 0 ? healthyPool : sortedTargets;
           chosen = pool.slice().sort((a, b) => {
             const ca = usedTargetCounts.get(a.id) || 0;
             const cb = usedTargetCounts.get(b.id) || 0;
@@ -1970,12 +2112,14 @@ async function autoBindNewAccountsIfEnabled(store) {
 }
 
 async function runAutoFailoverTick(store) {
-  if (!store.settings?.autoFailover) return false;
+  const mode = normalizeAutoFailoverMode(store.settings);
+  if (mode === 'off') return false;
   const exitChecks = readJson(EXIT_CHECKS_JSON, {});
   const serviceChecks = readJson(SERVICE_CHECKS_JSON, {});
   const targets = buildLogicalTargets(store, exitChecks);
   const targetMap = new Map(targets.map((t) => [t.id, t]));
   const healthMap = readMagpieAccountHealth(180000).byAccountKey; // >3 min lag
+  const failoverLogs = readJson(FAILOVER_LOG_JSON, []);
   let anyReplaced = false;
 
   for (const [providerId, b] of Object.entries(store.bindings || {})) {
@@ -1988,7 +2132,7 @@ async function runAutoFailoverTick(store) {
       const uid = `${providerId}:${accKey}`;
       const mh = healthMap[uid];
       const target = targetMap.get(tid);
-      if (!mh?.quotaStale || !target) {
+      if (!mh?.quotaStale || !target || isAccountInFailoverCooldown(providerId, accKey, failoverLogs)) {
         watchdogFailStreaks.delete(uid);
         continue;
       }
@@ -1996,7 +2140,7 @@ async function runAutoFailoverTick(store) {
       if (!res.ok) {
         const streak = (watchdogFailStreaks.get(uid) || 0) + 1;
         watchdogFailStreaks.set(uid, streak);
-        if (streak >= 2) anyConsecutiveFail = true;
+        if (streak >= 3) anyConsecutiveFail = true;
       } else {
         watchdogFailStreaks.delete(uid);
       }
@@ -2006,9 +2150,10 @@ async function runAutoFailoverTick(store) {
     if (anyConsecutiveFail) {
       const healRes = await healProviderAccounts(store, providerId, {
         autoReplace: true,
+        isAuto: true,
         exitChecks,
         serviceChecks,
-        triggerReason: '自动故障转移（额度滞后且连续探测失败）',
+        triggerReason: `自动故障转移（${mode === 'same-region' ? '仅同国家/地区' : '允许跨区'} · 连续3次探测失败）`,
       });
       if ((healRes.replaced || []).length > 0) anyReplaced = true;
       for (const r of healRes.replaced || []) {

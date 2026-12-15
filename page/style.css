@@ -401,6 +401,11 @@ h1, h2 { margin: 0; font-weight: 600; }
   color: var(--mp-muted);
   border: 1px solid var(--mp-line);
 }
+.mp-tag.warn {
+  background: color-mix(in srgb, var(--mp-warn) 12%, transparent);
+  color: var(--mp-warn);
+  border-color: color-mix(in srgb, var(--mp-warn) 28%, transparent);
+}
 .mp-acc-meta { font-size: 11px; color: var(--mp-muted); }
 .mp-select-clean { width: 100%; }
 
